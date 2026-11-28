@@ -27,6 +27,16 @@ function toSlug(s: string) {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40);
 }
 
+/** The greeting shown before the first question of a folder chat. */
+function folderGreeting(folderName: string, tableCount: number): Message {
+  return {
+    role: 'system',
+    content: `I'm ready to answer questions across all ${tableCount} table${tableCount !== 1 ? 's' : ''} in "${folderName}". Ask me anything — I can JOIN across tables.`,
+    results: [],
+    sql: null,
+  };
+}
+
 export default function FolderChat() {
   const { folderId } = useParams<{ folderId: string }>();
   const navigate = useNavigate();
@@ -120,17 +130,17 @@ export default function FolderChat() {
     setTableHeightPx(null);
   }, [folderId, abortStream]);
 
-  // ── Update welcome message once folder & datasets are resolved ────────────
+  // ── Greeting, kept current while nothing else is on screen ────────────────
+  // Re-runs as the folder resolves and its table count changes (datasets can
+  // load after the folder does), but only ever replaces the loading message or
+  // a previous greeting, never a conversation or a resumed session.
   useEffect(() => {
-    if (folderLoading || !folderDbId) return;
-    const count = datasets.filter(ds => ds.folder_id === folderDbId).length;
-    setMessages([{
-      role: 'system',
-      content: `I'm ready to answer questions across all ${count} table${count !== 1 ? 's' : ''} in "${folderName}". Ask me anything — I can JOIN across tables.`,
-      results: [],
-      sql: null,
-    }]);
-  }, [folderDbId, folderLoading]);
+    if (folderLoading || !folderDbId || activeSessionId !== null) return;
+    const greeting = folderGreeting(folderName, folderDatasets.length);
+    setMessages(prev =>
+      prev.length <= 1 && prev.every(m => m.role === 'system' && !m.isStreaming) ? [greeting] : prev
+    );
+  }, [folderDbId, folderLoading, folderName, folderDatasets.length, activeSessionId]);
 
   // ── Load session ─────────────────────────────────────────────────────────
   const loadSession = async (session: ChatSession) => {
@@ -259,11 +269,7 @@ export default function FolderChat() {
     if (activeSessionId === sessionId) {
       abortStream();
       setActiveSessionId(null);
-      setMessages([{
-        role: 'system',
-        content: `I'm ready to answer questions across all tables in "${folderName}".`,
-        results: [], sql: null,
-      }]);
+      setMessages([folderGreeting(folderName, folderDatasets.length)]);
       setActiveResults([]);
     }
   };
@@ -271,11 +277,7 @@ export default function FolderChat() {
   const handleNewChatButton = () => {
     abortStream();
     setActiveSessionId(null);
-    setMessages([{
-      role: 'system',
-      content: `I'm ready to answer questions across all ${folderDatasets.length} table${folderDatasets.length !== 1 ? 's' : ''} in "${folderName}". Ask me anything — I can JOIN across tables.`,
-      results: [], sql: null,
-    }]);
+    setMessages([folderGreeting(folderName, folderDatasets.length)]);
     setActiveResults([]);
     setActiveSql(null);
     setActiveQuestion('');

@@ -1,12 +1,7 @@
-import { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import { useState, useCallback, ReactNode } from 'react';
+import { ChoiceOption, DialogContext } from './dialog';
 
 type DialogType = 'alert' | 'confirm' | 'prompt' | 'choice';
-
-interface ChoiceOption {
-  label: string;
-  value: string;
-  danger?: boolean;
-}
 
 interface DialogState {
   isOpen: boolean;
@@ -16,21 +11,6 @@ interface DialogState {
   choices: ChoiceOption[];
   resolve: ((value?: any) => void) | null;
 }
-
-interface DialogContextType {
-  showAlert: (message: string) => Promise<void>;
-  showConfirm: (message: string) => Promise<boolean>;
-  showPrompt: (message: string, defaultValue?: string) => Promise<string | null>;
-  showChoice: (message: string, choices: ChoiceOption[]) => Promise<string | null>;
-}
-
-const DialogContext = createContext<DialogContextType | undefined>(undefined);
-
-export const useDialog = () => {
-  const context = useContext(DialogContext);
-  if (!context) throw new Error("useDialog must be used within DialogProvider");
-  return context;
-};
 
 export const DialogProvider = ({ children }: { children: ReactNode }) => {
   const [dialogState, setDialogState] = useState<DialogState>({

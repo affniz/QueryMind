@@ -22,6 +22,9 @@ Versions correspond to project milestones rather than strict semantic releases.
 - Mid-stream errors return a generic message instead of the raw exception
 
 ### Fixed
+- **Relationship Mapper no longer crashes when it's the first page loaded** (a reload or direct link showed a blank page: "Maximum update depth exceeded"). A fresh `[]` default for folders on every render kept re-triggering the node-layout effect; empty-list fallbacks are now stable constants, including the dashboard's `datasets`
+- Approving auto-detected relationships now reports the ones that fail (e.g. a relationship that already exists) instead of silently dropping them
+- Folder chat greeting shows the right table count when datasets load after the folder, and stays current as the folder's tables change, without ever replacing a conversation in progress
 - **Folder chat history works.** One chats router was mounted under three prefixes, so `/folders/{id}/chats` was handled as a *dataset* lookup: creating a folder chat failed with "Dataset not found" (and the first question was never sent), or silently attached the session to an unrelated dataset with the same id. Split into dataset-, folder- and session-scoped routers, which also removes stray routes such as `PATCH /datasets/{session_id}`
 - Answers served from the cache are now saved to the chat session; previously a new chat asking a previously asked question stayed empty
 - The answer cache key now covers the tables and relationships in scope, so moving datasets between folders or editing relationships can't return a stale answer
@@ -40,6 +43,7 @@ Versions correspond to project milestones rather than strict semantic releases.
 - `setup_readonly` no longer re-grants the read-only role access to every table; it now takes the role name and password from `READONLY_DATABASE_URL` and works with `postgresql+psycopg://` URLs
 
 ### Changed
+- `npm run lint` (and so CI) now fails on lint warnings, not just errors; the three existing warnings are fixed. `useDialog` and the dialog context moved to `context/dialog.ts` so `DialogContext.tsx` only exports a component (needed for React Fast Refresh)
 - CI runs on Python 3.14, the version the Docker image ships, instead of 3.13; the README's badge and prerequisites now say 3.14 (it previously claimed 3.10+, below the 3.11 minimum of the pinned pandas)
 
 ### Removed

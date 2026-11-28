@@ -15,8 +15,8 @@ import {
   Edge
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import api from '../utils/api';
-import { Dataset } from '../types';
+import api, { formatApiError } from '../utils/api';
+import { Dataset, Folder } from '../types';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { useFolders } from '../hooks/useFolders';
@@ -34,6 +34,11 @@ interface Relationship {
   source_column: string;
   target_column: string;
 }
+
+// Stable fallback while folders load. A fresh `[]` on every render made the layout
+// effect below (which depends on `folders` and calls setNodes) loop until React
+// gave up with "Maximum update depth exceeded" whenever this page loaded first.
+const NO_FOLDERS: Folder[] = [];
 
 const TableNode = ({ data }: { data: TableNodeData }) => {
   return (
@@ -68,7 +73,7 @@ const TableNode = ({ data }: { data: TableNodeData }) => {
 export default function RelationshipMapper() {
   const { activeFolder, datasets: allDatasets } = useOutletContext<{ activeFolder: string | null, datasets: Dataset[] }>();
   const queryClient = useQueryClient();
-  const { data: folders = [] } = useFolders();
+  const { data: folders = NO_FOLDERS } = useFolders();
   
   const [nodes, setNodes, onNodesChange] = useNodesState<any>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<any>([]);
@@ -235,6 +240,7 @@ export default function RelationshipMapper() {
 
   const approveSuggestions = async () => {
     let created = 0;
+    const failures: string[] = [];
     for (let i = 0; i < suggestions.length; i++) {
       const checkbox = document.getElementById(`sug-${i}`) as HTMLInputElement;
       if (checkbox && checkbox.checked) {
@@ -247,12 +253,17 @@ export default function RelationshipMapper() {
             target_column: sug.target_column
           });
           created++;
-        } catch (e) {
+        } catch (err: any) {
+          // e.g. "This relationship already exists." for a suggestion that's already mapped
+          failures.push(formatApiError(err?.response?.data?.detail) || err?.message || 'Unknown error');
         }
       }
     }
     setShowModal(false);
-    if (created > 0) toast.success(`Successfully created ${created} relationships!`);
+    if (created > 0) toast.success(`Successfully created ${created} relationship${created !== 1 ? 's' : ''}!`);
+    if (failures.length > 0) {
+      toast.error(`${failures.length} relationship${failures.length !== 1 ? 's' : ''} could not be created: ${failures[0]}`);
+    }
     queryClient.invalidateQueries({ queryKey: ['relationships'] });
   };
 
