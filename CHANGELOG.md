@@ -9,6 +9,10 @@ Versions correspond to project milestones rather than strict semantic releases.
 
 ## [Unreleased]
 
+### Added
+- CI `frontend` job (Node 22): `npm ci`, type-check, lint, unit tests and production build on every push and PR. Previously only the backend was checked
+- `npm run typecheck` and `npm test` scripts; first frontend unit test covers the SSE parser, including every split point of a real `/ask` stream
+
 ### Security
 - **Tenant isolation is now enforced by Postgres.** Previously the read-only role could read every table, including `users` (password hashes), `chat_messages` and every other user's datasets, and the SQL guard could be bypassed (subqueries in `WHERE`/select lists, functions such as `query_to_xml`), so one user could read another's data. LLM queries now run under a per-user reader role with access to only that user's tables; the read-only login role has no table privileges. Existing deployments are migrated by revision `d4f8b2e6a1c0` and by `setup_readonly` at startup
 - SQL guard rewritten on `sqlglot`: inspects the whole syntax tree, allowlists functions, and executes the regenerated SQL. Replaces `sqlparse`
