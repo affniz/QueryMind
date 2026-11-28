@@ -6,7 +6,7 @@ export function useFolders() {
   return useQuery({
     queryKey: ['folders'],
     queryFn: async (): Promise<Folder[]> => {
-      const res = await api.get('/folders');
+      const res = await api.get('/folders/');
       return res.data;
     },
   });
@@ -16,7 +16,7 @@ export function useCreateFolder() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (name: string): Promise<Folder> => {
-      const res = await api.post('/folders', { name });
+      const res = await api.post('/folders/', { name });
       return res.data;
     },
     onSuccess: () => {

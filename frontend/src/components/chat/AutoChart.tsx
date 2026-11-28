@@ -44,14 +44,17 @@ export default function AutoChart({ data }: AutoChartProps) {
             fontSize={12} 
             tickLine={false} 
             axisLine={false} 
-            tickFormatter={(val: string) => val.length > 15 ? val.substring(0, 15) + '...' : val}
+            tickFormatter={(val: unknown) => {
+              const label = String(val ?? '');
+              return label.length > 15 ? label.substring(0, 15) + '...' : label;
+            }}
           />
           <YAxis 
             stroke="#64748b" 
             fontSize={12} 
             tickLine={false} 
             axisLine={false} 
-            tickFormatter={(value: number) => value >= 1000 ? `${(value / 1000).toFixed(1)}k` : value.toString()} 
+            tickFormatter={(value: number) => Math.abs(value) >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value)} 
           />
           <Tooltip 
             contentStyle={{ backgroundColor: '#11141d', borderColor: 'rgba(255,255,255,0.1)', borderRadius: '8px', color: '#fff', boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.5)' }}

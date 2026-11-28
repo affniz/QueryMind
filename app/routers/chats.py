@@ -28,7 +28,13 @@ from app.schemas import (
     ChatSessionResponse,
 )
 
-router = APIRouter()
+# One router per scope. A single router mounted under all three prefixes made
+# /folders/{id}/chats resolve to the *dataset* handler (identical path
+# templates, first match wins) and exposed stray routes such as
+# PATCH /datasets/{session_id}.
+dataset_router = APIRouter()   # mounted at /datasets
+folder_router = APIRouter()    # mounted at /folders
+session_router = APIRouter()   # mounted at /chats
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +60,7 @@ def _get_owned_session(session_id: int, current_user: User, db: Session) -> Chat
 # Dataset-scoped routes  (for uncategorised datasets)
 # ---------------------------------------------------------------------------
 
-@router.get("/{dataset_id}/chats", response_model=list[ChatSessionResponse])
+@dataset_router.get("/{dataset_id}/chats", response_model=list[ChatSessionResponse])
 def list_dataset_sessions(
     dataset_id: int,
     current_user: User = Depends(get_current_user),
@@ -75,7 +81,7 @@ def list_dataset_sessions(
     return sessions
 
 
-@router.post("/{dataset_id}/chats", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
+@dataset_router.post("/{dataset_id}/chats", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
 def create_dataset_session(
     dataset_id: int,
     body: ChatSessionCreate,
@@ -104,7 +110,7 @@ def create_dataset_session(
 # Folder-scoped routes
 # ---------------------------------------------------------------------------
 
-@router.get("/{folder_id}/chats", response_model=list[ChatSessionResponse])
+@folder_router.get("/{folder_id}/chats", response_model=list[ChatSessionResponse])
 def list_folder_sessions(
     folder_id: int,
     current_user: User = Depends(get_current_user),
@@ -125,7 +131,7 @@ def list_folder_sessions(
     return sessions
 
 
-@router.post("/{folder_id}/chats", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
+@folder_router.post("/{folder_id}/chats", response_model=ChatSessionResponse, status_code=status.HTTP_201_CREATED)
 def create_folder_session(
     folder_id: int,
     body: ChatSessionCreate,
@@ -154,7 +160,7 @@ def create_folder_session(
 # Session-level routes  (shared for both scopes)
 # ---------------------------------------------------------------------------
 
-@router.get("/{session_id}", response_model=ChatSessionDetailResponse)
+@session_router.get("/{session_id}", response_model=ChatSessionDetailResponse)
 def get_session(
     session_id: int,
     current_user: User = Depends(get_current_user),
@@ -163,7 +169,7 @@ def get_session(
     return _get_owned_session(session_id, current_user, db)
 
 
-@router.patch("/{session_id}", response_model=ChatSessionResponse)
+@session_router.patch("/{session_id}", response_model=ChatSessionResponse)
 def rename_session(
     session_id: int,
     body: ChatSessionRename,
@@ -177,7 +183,7 @@ def rename_session(
     return session
 
 
-@router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+@session_router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_session(
     session_id: int,
     current_user: User = Depends(get_current_user),

@@ -261,3 +261,46 @@ def test_ask_cte(client, auth_headers):
     ans = parse_sse_response(res)
     assert ans["row_count"] == 2
 
+
+
+def _ask(client, headers, dataset_id, sql, answer, **body):
+    sql_mock = MagicMock()
+    sql_mock.choices[0].message.content = sql
+    with patch("app.routers.ask.client") as mock_client:
+        mock_client.chat.completions.create.side_effect = [sql_mock, _make_stream_mock(answer)]
+        res = client.post(f"/datasets/{dataset_id}/ask", json=body, headers=headers)
+        llm_calls = mock_client.chat.completions.create.call_count
+    assert res.status_code == 200
+    done = [json.loads(block.split("data: ", 1)[1]) for block in res.text.split("\n\n") if block.startswith("event: done")]
+    return done[0], llm_calls
+
+
+def test_cached_answer_is_saved_to_new_session(client, auth_headers):
+    data = upload_csv_helper(client, auth_headers, b"name,age\nAlice,30", "cachesess.csv")
+    sql = f"SELECT name FROM {data['table_name']}"
+    s1 = client.post(f"/datasets/{data['id']}/chats", json={"title": "one"}, headers=auth_headers).json()["id"]
+    s2 = client.post(f"/datasets/{data['id']}/chats", json={"title": "two"}, headers=auth_headers).json()["id"]
+
+    first, _ = _ask(client, auth_headers, data["id"], sql, "Alice.", question="Who?", session_id=s1)
+    second, llm_calls = _ask(client, auth_headers, data["id"], sql, "unused", question="Who?", session_id=s2)
+    assert first["cached"] is False
+    assert second["cached"] is True and llm_calls == 0
+
+    # A brand-new session asking a previously answered question used to stay empty.
+    messages = client.get(f"/chats/{s2}", headers=auth_headers).json()["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"].strip() == "Alice."
+    assert messages[1]["sql"] == sql and messages[1]["results"] == [{"name": "Alice"}]
+
+
+def test_cache_key_tracks_tables_in_scope(client, auth_headers):
+    data = upload_csv_helper(client, auth_headers, b"name,age\nAlice,30", "scope1.csv")
+    other = upload_csv_helper(client, auth_headers, b"city\nParis", "scope2.csv")
+    sql = f"SELECT name FROM {data['table_name']}"
+
+    a, _ = _ask(client, auth_headers, data["id"], sql, "x", question="Same?", folder_dataset_ids=[])
+    b, _ = _ask(client, auth_headers, data["id"], sql, "x", question="Same?", folder_dataset_ids=[])
+    c, calls = _ask(client, auth_headers, data["id"], sql, "x", question="Same?", folder_dataset_ids=[other["id"]])
+    assert (a["cached"], b["cached"]) == (False, True)
+    # A different set of visible tables can change the SQL, so it must not reuse the answer.
+    assert c["cached"] is False and calls == 2

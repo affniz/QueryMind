@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import api from '../utils/api';
+import api, { formatApiError } from '../utils/api';
 import { Database, Folder, FolderOpen, Upload, Plus, ChevronRight, ChevronDown, Search, Trash2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useDialog } from '../context/DialogContext';
 import { Dataset } from '../types';
@@ -66,8 +66,9 @@ export default function Sidebar({ activeFolder, setActiveFolder, datasets }: Sid
         if (folder) setActiveFolder(folder.name);
       }
     },
-    onError: () => {
-      toast.error("Failed to upload dataset.");
+    onError: (err: any) => {
+      // Show the server's reason (e.g. empty columns, name collisions)
+      toast.error(formatApiError(err?.response?.data?.detail) || "Failed to upload dataset.");
     }
   });
 
@@ -80,6 +81,8 @@ export default function Sidebar({ activeFolder, setActiveFolder, datasets }: Sid
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>, folderId: number | null = null) => {
     const file = e.target.files?.[0];
+    // Reset so choosing the same file again (e.g. after fixing it) still fires onChange
+    e.target.value = '';
     if (!file) return;
     const formData = new FormData();
     formData.append('file', file);

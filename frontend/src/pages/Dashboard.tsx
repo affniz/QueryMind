@@ -1,14 +1,14 @@
 import { useState, useEffect } from 'react';
-import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
+import { Outlet, Link, useLocation } from 'react-router-dom';
 import Sidebar from '../components/Sidebar';
 import { BrainCircuit, User, LogOut } from 'lucide-react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useDatasets } from '../hooks/useDatasets';
 import { useInactivityLogout } from '../hooks/useInactivityLogout';
+import { logout as endSession } from '../utils/session';
 
 export default function Dashboard() {
   const location = useLocation();
-  const navigate = useNavigate();
   const [activeFolder, setActiveFolder] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState('User');
 
@@ -27,14 +27,8 @@ export default function Dashboard() {
     }
   }, []);
 
-  const logout = () => {
-    localStorage.removeItem('token');
-    // Clear folder/dataset-mapping state so they don't bleed into the next session
-    localStorage.removeItem('qm_folders');
-    localStorage.removeItem('qm_ds_folders');
-    navigate('/auth');
-    window.location.reload();
-  };
+  // Clears the token and per-user localStorage keys, then reloads into /auth
+  const logout = () => endSession();
 
   // Auto-logout after 1 hour of inactivity (no mouse/keyboard/touch/scroll)
   useInactivityLogout(logout);

@@ -1,15 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { BrainCircuit } from 'lucide-react';
 import api from '../utils/api';
 import { useMutation } from '@tanstack/react-query';
 import { toast } from 'sonner';
+import { formatApiError } from '../utils/api';
+import { clearAuthNotice, peekAuthNotice } from '../utils/session';
 
 export default function Auth() {
   const [isLogin, setIsLogin] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const navigate = useNavigate();
+
+  // e.g. "Your session has expired" after an automatic sign-out. Read during
+  // render (pure) and cleared in an effect, so it survives StrictMode re-runs.
+  const [notice] = useState(peekAuthNotice);
+  useEffect(() => clearAuthNotice(), []);
 
   const authMutation = useMutation({
     mutationFn: async () => {
@@ -38,7 +45,7 @@ export default function Auth() {
       }
     },
     onError: (err: any) => {
-      toast.error(err.response?.data?.detail || "An error occurred");
+      toast.error(formatApiError(err.response?.data?.detail) || "An error occurred");
     }
   });
 
@@ -54,6 +61,12 @@ export default function Auth() {
           <BrainCircuit size={40} className="text-accent-primary" />
           <h1 className="text-3xl font-bold m-0 text-white">QueryMind</h1>
         </div>
+
+        {notice && (
+          <div role="status" className="mb-6 text-sm text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-4 py-3">
+            {notice}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           <div className="flex flex-col gap-2">
