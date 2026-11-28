@@ -194,10 +194,64 @@ async def _generate_sql(
 # Shared pipeline: SQL generation → validation → sandboxed execution → answer
 # ---------------------------------------------------------------------------
 
-def _history_hash(request: AskRequest) -> str:
-    return hashlib.md5(
-        json.dumps([h.model_dump() for h in request.history], sort_keys=True).encode()
-    ).hexdigest()[:8]
+def _cache_key(
+    kind: str,
+    user_id: int,
+    scope_id: int,
+    request: AskRequest,
+    datasets: list[Dataset],
+    relationships: list[Relationship],
+) -> str:
+    """Cache key covering everything that shapes the answer.
+
+    Besides the question and conversation history, it includes the exact set of
+    tables and relationships the LLM is shown, so moving a dataset between
+    folders or editing relationships can never return a stale answer.
+    The "<kind>:<user>:<scope>:" prefix is what purge_query_cache() matches on.
+    """
+    fingerprint = json.dumps({
+        "question": request.question.strip().lower(),
+        "history": [h.model_dump() for h in request.history],
+        "datasets": sorted(ds.id for ds in datasets),
+        "relationships": sorted(rel.id for rel in relationships),
+    }, sort_keys=True)
+    digest = hashlib.sha256(fingerprint.encode()).hexdigest()[:32]
+    return f"{kind}:{user_id}:{scope_id}:{digest}"
+
+
+def _persist_exchange(
+    db: Session,
+    current_user: User,
+    request: AskRequest,
+    answer: str,
+    sql_query: str,
+    results: list[dict[str, Any]],
+) -> None:
+    """Save the question and answer to the request's chat session, if it has one."""
+    if request.session_id is None:
+        return
+    try:
+        session = db.execute(
+            select(ChatSession).where(
+                ChatSession.id == request.session_id,
+                ChatSession.user_id == current_user.id,
+            )
+        ).scalar_one_or_none()
+        if session:
+            db.add(ChatMessage(session_id=session.id, role="user", content=request.question))
+            db.add(ChatMessage(
+                session_id=session.id,
+                role="assistant",
+                content=answer,
+                sql=sql_query,
+                results=results,
+            ))
+            # Bump updated_at so the sessions list re-sorts correctly
+            session.updated_at = func.now()
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning("Failed to persist chat messages to session %s: %s", request.session_id, e)
 
 
 def _strip_internal_columns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -297,7 +351,15 @@ def _read_cache(cache_key: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _cached_event_stream(cached_data: dict[str, Any]) -> StreamingResponse:
+def _cached_event_stream(
+    cached_data: dict[str, Any],
+    *,
+    request: AskRequest,
+    current_user: User,
+    db: Session,
+) -> StreamingResponse:
+    results = _strip_internal_columns(cached_data["results"])
+
     async def stream() -> AsyncGenerator[str, None]:
         yield f"event: sql\ndata: {json.dumps(cached_data['sql_query'])}\n\n"
         for word in cached_data["answer"].split(" "):
@@ -305,10 +367,12 @@ def _cached_event_stream(cached_data: dict[str, Any]) -> StreamingResponse:
             await asyncio.sleep(0)
         done_payload = {
             "row_count": cached_data["row_count"],
-            "results": _strip_internal_columns(cached_data["results"]),
+            "results": results,
             "cached": True,
         }
         yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+        # A cached answer is still part of this conversation.
+        _persist_exchange(db, current_user, request, cached_data["answer"], cached_data["sql_query"], results)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 
@@ -368,28 +432,7 @@ def _answer_event_stream(
         yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
 
         # 4. Persist messages to the chat session (if a session_id was provided)
-        if request.session_id is not None:
-            try:
-                session = db.execute(
-                    select(ChatSession).where(
-                        ChatSession.id == request.session_id,
-                        ChatSession.user_id == current_user.id,
-                    )
-                ).scalar_one_or_none()
-                if session:
-                    db.add(ChatMessage(session_id=session.id, role="user", content=request.question))
-                    db.add(ChatMessage(
-                        session_id=session.id,
-                        role="assistant",
-                        content=full_answer,
-                        sql=sql_query,
-                        results=results,
-                    ))
-                    # Bump updated_at so the sessions list re-sorts correctly
-                    session.updated_at = func.now()
-                    db.commit()
-            except Exception as e:
-                logger.warning("Failed to persist chat messages to session %s: %s", request.session_id, e)
+        _persist_exchange(db, current_user, request, full_answer, sql_query, results)
 
         # 5. Cache the completed response for 24 hours
         try:
@@ -452,19 +495,9 @@ async def ask_question(
             detail=f"Dataset with id {dataset_id} not found",
         )
 
-    # Include a hash of the history so that the same question asked in a
-    # different conversational context does not return a stale cached answer.
-    cache_key = (
-        f"query:{current_user.id}:{dataset_id}:"
-        f"{request.question.strip().lower()}:{_history_hash(request)}"
-    )
-    cached_data = _read_cache(cache_key)
-    if cached_data:
-        return _cached_event_stream(cached_data)
-
-    all_datasets = db.execute(
+    all_datasets = list(db.execute(
         select(Dataset).where(Dataset.user_id == current_user.id)
-    ).scalars().all()
+    ).scalars().all())
 
     # Scope the LLM context to only the datasets in the same folder.
     # If the frontend sends folder_dataset_ids, restrict to those IDs only
@@ -474,6 +507,11 @@ async def ask_question(
         all_datasets = [ds for ds in all_datasets if ds.id in allowed_folder_ids]
 
     relationships = _load_relationships(db, [ds.id for ds in all_datasets])
+
+    cache_key = _cache_key("query", current_user.id, dataset_id, request, all_datasets, relationships)
+    cached_data = _read_cache(cache_key)
+    if cached_data:
+        return _cached_event_stream(cached_data, request=request, current_user=current_user, db=db)
 
     try:
         schema_prompt = build_schema_prompt(dataset, all_datasets, relationships)
@@ -540,15 +578,12 @@ async def ask_folder(
             detail="This folder has no datasets. Please upload a CSV first.",
         )
 
-    cache_key = (
-        f"folder_query:{current_user.id}:{folder_id}:"
-        f"{request.question.strip().lower()}:{_history_hash(request)}"
-    )
+    relationships = _load_relationships(db, [ds.id for ds in all_datasets])
+
+    cache_key = _cache_key("folder_query", current_user.id, folder_id, request, list(all_datasets), relationships)
     cached_data = _read_cache(cache_key)
     if cached_data:
-        return _cached_event_stream(cached_data)
-
-    relationships = _load_relationships(db, [ds.id for ds in all_datasets])
+        return _cached_event_stream(cached_data, request=request, current_user=current_user, db=db)
 
     try:
         # target_dataset=None → folder-scoped prompt

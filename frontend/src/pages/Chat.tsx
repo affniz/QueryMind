@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate, useOutletContext } from 'react-router-dom';
 import { X, Sparkles, GripHorizontal, Code2, ChevronDown } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import api from '../utils/api';
+import { useQuery } from '@tanstack/react-query';
+import api, { formatApiError } from '../utils/api';
+import { streamAsk } from '../utils/askStream';
 import { Dataset, HistoryEntry, Message, ChatSession } from '../types';
 import AutoChart from '../components/chat/AutoChart';
 import DataTable from '../components/chat/DataTable';
@@ -11,8 +12,6 @@ import ChatInput from '../components/chat/ChatInput';
 import ChatSessionPanel from '../components/chat/ChatSessionPanel';
 import ExportButton from '../components/chat/ExportButton';
 import { useChatSessions } from '../hooks/useChatSessions';
-
-const API_BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000';
 
 /** Number of past conversation turns (user+assistant pairs) sent to the LLM. */
 const MAX_HISTORY_TURNS = 3;
@@ -41,7 +40,6 @@ function toSlug(s: string) {
 export default function Chat() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const { datasets } = useOutletContext<{ activeFolder: string | null; datasets: Dataset[] }>();
 
   // Compute the IDs of all datasets in the same folder as the current one.
@@ -64,8 +62,15 @@ export default function Chat() {
   const [activeResults, setActiveResults] = useState<any[]>([]);
   const [activeQuestion, setActiveQuestion] = useState<string>('');
 
-  // Keep a ref to the active SSE reader so we can cancel it if needed.
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  // The in-flight answer stream. Aborted whenever the view changes (another
+  // dataset, another session, new chat, unmount) so it can't write into it.
+  const abortRef = useRef<AbortController | null>(null);
+  const abortStream = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsAsking(false);
+  }, []);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // SQL query collapsed by default — toggle to expand
   const [sqlExpanded, setSqlExpanded] = useState(false);
@@ -145,7 +150,7 @@ export default function Chat() {
   });
 
   // ── Chat session hooks ──────────────────────────────────────────────────
-  const { sessions, isLoadingSessions, createSession, renameSession, deleteSession } =
+  const { sessions, isLoadingSessions, refreshSessions, createSession, renameSession, deleteSession } =
     useChatSessions(id ? { type: 'dataset', id } : undefined);
 
   // ── Export filename ─────────────────────────────────────────────────────
@@ -156,6 +161,7 @@ export default function Chat() {
 
   // ── Reset state when the dataset changes ────────────────────────────────
   useEffect(() => {
+    abortStream();
     setMessages([]);
     setActiveSql(null);
     setActiveResults([]);
@@ -163,7 +169,7 @@ export default function Chat() {
     setSplitPct(50);
     setSqlExpanded(false);
     setActiveSessionId(null);
-  }, [id]);
+  }, [id, abortStream]);
 
   // ── Initialize messages and preview panel once data is ready ────────────
   useEffect(() => {
@@ -181,6 +187,7 @@ export default function Chat() {
 
   // ── Load a session (restore its messages) ──────────────────────────────
   const loadSession = async (session: ChatSession) => {
+    abortStream();
     setActiveSessionId(session.id);
     setActiveSql(null);
     setActiveResults([]);
@@ -249,154 +256,72 @@ export default function Chat() {
     return history.slice(-(MAX_HISTORY_TURNS * 2));
   };
 
-  const handleSubmit = async (input: string) => {
-    // On the very first question of a session-less chat, create the session now
-    let sessionId = activeSessionId;
-    if (sessionId === null) {
-      sessionId = await handleNewChat(input);
-    }
+  /** Replace the last message (the streaming placeholder) in place. */
+  const updateLastMessage = (update: (last: Message) => Message) => {
+    setMessages(prev => {
+      if (prev.length === 0) return prev;
+      const updated = [...prev];
+      updated[updated.length - 1] = update(updated[updated.length - 1]);
+      return updated;
+    });
+  };
 
-    const userMessage: Message = { role: 'user', content: input };
+  const handleSubmit = async (input: string) => {
     const history = buildHistory(messages);
 
-    setMessages(prev => [...prev, userMessage]);
+    abortStream();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setMessages(prev => [
+      ...prev,
+      { role: 'user', content: input },
+      // Placeholder that the streamed answer fills in
+      { role: 'system', content: '', isStreaming: true, sql: null, results: [] },
+    ]);
     setIsAsking(true);
     setActiveQuestion(input);
     setActiveSql(null);
     setSqlExpanded(false);
 
-    // Add a placeholder streaming message that we'll update in-place
-    const streamingPlaceholder: Message = {
-      role: 'system',
-      content: '',
-      isStreaming: true,
-      sql: null,
-      results: [],
-    };
-    setMessages(prev => [...prev, streamingPlaceholder]);
+    const showError = (message: string) =>
+      updateLastMessage(() => ({ role: 'system', content: `Sorry, I couldn't process that query. ${message}`, isStreaming: false }));
 
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`${API_BASE}/datasets/${id}/ask`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      // On the very first question of a session-less chat, create the session now
+      let sessionId = activeSessionId;
+      if (sessionId === null) {
+        sessionId = await handleNewChat(input);
+      }
+      if (controller.signal.aborted) return;
+
+      await streamAsk(
+        `/datasets/${id}/ask`,
+        { question: input, history, folder_dataset_ids: folderDatasetIds, session_id: sessionId },
+        {
+          onSql: sql => {
+            setActiveSql(sql);
+            updateLastMessage(last => ({ ...last, sql }));
+          },
+          onToken: token => updateLastMessage(last => ({ ...last, content: last.content + token })),
+          onDone: payload => {
+            setActiveResults(payload.results ?? []);
+            updateLastMessage(last => ({ ...last, isStreaming: false, results: payload.results ?? [] }));
+            // Refresh session list so updated_at re-sorts
+            refreshSessions();
+          },
+          onError: showError,
         },
-        body: JSON.stringify({
-          question: input,
-          history,
-          folder_dataset_ids: folderDatasetIds,
-          session_id: sessionId,
-        }),
-      });
-
-      if (!response.ok || !response.body) {
-        const errorData = await response.json().catch(() => ({ detail: 'Unknown error' }));
-        setMessages(prev => {
-          const updated = [...prev];
-          updated[updated.length - 1] = {
-            role: 'system',
-            content: `Sorry, I couldn't process that query. ${errorData.detail || ''}`,
-            isStreaming: false,
-          };
-          return updated;
-        });
-        return;
-      }
-
-      const reader = response.body.getReader();
-      readerRef.current = reader;
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (line.startsWith('event: ')) {
-            // events are followed by a data line; handled below
-          } else if (line.startsWith('data: ')) {
-            const rawData = line.slice(6).trim();
-            if (!rawData) continue;
-
-            // Peek at the preceding event line from the raw buffer
-            const eventLine = lines[lines.indexOf(line) - 1] ?? '';
-            const eventType = eventLine.startsWith('event: ')
-              ? eventLine.slice(7).trim()
-              : 'token';
-
-            try {
-              const payload = JSON.parse(rawData);
-
-              if (eventType === 'sql') {
-                setActiveSql(payload);
-                setMessages(prev => {
-                  const updated = [...prev];
-                  updated[updated.length - 1] = {
-                    ...updated[updated.length - 1],
-                    sql: payload,
-                  };
-                  return updated;
-                });
-              } else if (eventType === 'token') {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const last = updated[updated.length - 1];
-                  updated[updated.length - 1] = {
-                    ...last,
-                    content: last.content + payload,
-                  };
-                  return updated;
-                });
-              } else if (eventType === 'done') {
-                setActiveResults(payload.results ?? []);
-                setMessages(prev => {
-                  const updated = [...prev];
-                  updated[updated.length - 1] = {
-                    ...updated[updated.length - 1],
-                    isStreaming: false,
-                    results: payload.results ?? [],
-                  };
-                  return updated;
-                });
-                // Refresh session list so updated_at re-sorts
-                queryClient.invalidateQueries({ queryKey: ['chat-sessions', id] });
-              } else if (eventType === 'error') {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  updated[updated.length - 1] = {
-                    role: 'system',
-                    content: `Sorry, an error occurred while generating the answer: ${payload}`,
-                    isStreaming: false,
-                  };
-                  return updated;
-                });
-              }
-            } catch {
-              // Non-JSON data line — skip
-            }
-          }
-        }
-      }
+        controller.signal,
+      );
     } catch (err: any) {
-      setMessages(prev => {
-        const updated = [...prev];
-        updated[updated.length - 1] = {
-          role: 'system',
-          content: `Sorry, I couldn't process that query. ${err.message ?? ''}`,
-          isStreaming: false,
-        };
-        return updated;
-      });
+      if (controller.signal.aborted) return;
+      showError(formatApiError(err?.response?.data?.detail) || err?.message || '');
     } finally {
-      setIsAsking(false);
-      readerRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsAsking(false);
+      }
     }
   };
 
@@ -404,6 +329,7 @@ export default function Chat() {
     await deleteSession(sessionId);
     if (activeSessionId === sessionId) {
       // Reset to the fresh "no session" view
+      abortStream();
       setActiveSessionId(null);
       if (datasetInfo && previewData) {
         setMessages([{
@@ -426,6 +352,7 @@ export default function Chat() {
   };
 
   const handleNewChatButton = async () => {
+    abortStream();
     setActiveSessionId(null);
     if (datasetInfo && previewData) {
       setMessages([{

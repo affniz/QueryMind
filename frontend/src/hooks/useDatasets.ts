@@ -6,7 +6,7 @@ export function useDatasets() {
   return useQuery({
     queryKey: ['datasets'],
     queryFn: async (): Promise<Dataset[]> => {
-      const res = await api.get('/datasets?skip=0&limit=100');
+      const res = await api.get('/datasets/?skip=0&limit=100');
       return res.data;
     },
   });

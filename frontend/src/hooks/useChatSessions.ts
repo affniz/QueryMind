@@ -61,6 +61,8 @@ export function useChatSessions(scope: SessionScope | undefined) {
   return {
     sessions,
     isLoadingSessions,
+    /** Re-fetch the list, e.g. after a new message bumps a session's updated_at. */
+    refreshSessions: () => queryClient.invalidateQueries({ queryKey }),
     createSession: createMutation.mutateAsync,
     isCreating: createMutation.isPending,
     renameSession: renameMutation.mutateAsync,

@@ -5,39 +5,14 @@ interface DataTableProps {
 export default function DataTable({ data }: DataTableProps) {
   if (!data || data.length === 0) return null;
   
-  const groupData = (rawData: any[]) => {
-    if (rawData.length <= 1) return rawData;
-    const firstCol = Object.keys(rawData[0])[0];
-    const hasDuplicates = new Set(rawData.map(r => r[firstCol])).size !== rawData.length;
-    
-    if (!hasDuplicates) return rawData;
-
-    const grouped: any[] = [];
-    rawData.forEach(row => {
-      const existing = grouped.find(g => g[firstCol] === row[firstCol]);
-      if (existing) {
-        Object.keys(row).forEach(col => {
-          if (col === firstCol) return;
-          if (existing[col] === undefined) {
-             existing[col] = row[col];
-          } else if (Array.isArray(existing[col])) {
-             if (!existing[col].some((val: any) => JSON.stringify(val) === JSON.stringify(row[col]))) {
-               existing[col].push(row[col]);
-             }
-          } else if (JSON.stringify(existing[col]) !== JSON.stringify(row[col])) {
-             existing[col] = [existing[col], row[col]];
-          }
-        });
-      } else {
-        grouped.push({ ...row });
-      }
-    });
-    return grouped;
-  };
-
-  const displayData = groupData(data);
+  // Rows are shown exactly as the query returned them. (Merging rows that share
+  // a first-column value used to misalign the other columns.)
+  const displayData = data;
   // Strip internal DB columns (e.g. _record_id) — never show underscore-prefixed columns
   const columns = Object.keys(displayData[0]).filter(col => !col.startsWith('_'));
+
+  const formatCell = (value: any) =>
+    typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value ?? '');
 
   return (
     <div className="h-full overflow-auto scrollbar-custom bg-[#11141d]">
@@ -56,11 +31,7 @@ export default function DataTable({ data }: DataTableProps) {
             <tr key={i} className="even:bg-white/[0.02]">
               {columns.map(col => (
                 <td key={col} className="py-3 px-4 border-b border-white/5 text-slate-300 whitespace-nowrap">
-                  {Array.isArray(row[col]) 
-                    ? row[col].map((val: any) => (typeof val === 'object' && val !== null) ? JSON.stringify(val) : String(val ?? '')).join(', ') 
-                    : (typeof row[col] === 'object' && row[col] !== null) 
-                      ? JSON.stringify(row[col]) 
-                      : String(row[col] ?? '')}
+                  {formatCell(row[col])}
                 </td>
               ))}
             </tr>

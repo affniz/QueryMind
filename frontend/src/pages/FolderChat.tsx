@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate, useOutletContext } from 'react-router-dom';
 import { X, Sparkles, GripHorizontal, Database } from 'lucide-react';
-import { useQueryClient } from '@tanstack/react-query';
-import api from '../utils/api';
+import api, { formatApiError } from '../utils/api';
+import { streamAsk } from '../utils/askStream';
 import { Dataset, HistoryEntry, Message, ChatSession } from '../types';
 import AutoChart from '../components/chat/AutoChart';
 import DataTable from '../components/chat/DataTable';
@@ -12,7 +12,6 @@ import ChatSessionPanel from '../components/chat/ChatSessionPanel';
 import ExportButton from '../components/chat/ExportButton';
 import { useChatSessions } from '../hooks/useChatSessions';
 
-const API_BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000';
 const MAX_HISTORY_TURNS = 3;
 
 function getUserIdFromToken(): number | null {
@@ -31,7 +30,6 @@ function toSlug(s: string) {
 export default function FolderChat() {
   const { folderId } = useParams<{ folderId: string }>();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const { datasets } = useOutletContext<{ activeFolder: string | null; datasets: Dataset[] }>();
 
   // Folder resolution state — must be declared before folderDatasets
@@ -51,7 +49,14 @@ export default function FolderChat() {
   const [activeSql, setActiveSql] = useState<string | null>(null);
   const [activeResults, setActiveResults] = useState<any[]>([]);
   const [activeQuestion, setActiveQuestion] = useState<string>('');
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  // The in-flight answer stream; aborted whenever the view changes.
+  const abortRef = useRef<AbortController | null>(null);
+  const abortStream = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsAsking(false);
+  }, []);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // Resizable table panel
   const [tableHeightPx, setTableHeightPx] = useState<number | null>(null);
@@ -77,7 +82,7 @@ export default function FolderChat() {
 
   // ── Chat sessions ────────────────────────────────────────────────────────
   const scope = folderDbId ? { type: 'folder' as const, id: String(folderDbId) } : undefined;
-  const { sessions, isLoadingSessions, createSession, renameSession, deleteSession } = useChatSessions(scope);
+  const { sessions, isLoadingSessions, refreshSessions, createSession, renameSession, deleteSession } = useChatSessions(scope);
 
   // ── Export filename ──────────────────────────────────────────────────────
   const userId = getUserIdFromToken();
@@ -92,14 +97,19 @@ export default function FolderChat() {
       if (found) {
         setFolderDbId(found.id);
         setFolderName(found.name);
+      } else {
+        setMessages([{ role: 'system', content: `Folder "${folderId}" was not found.`, results: [], sql: null }]);
       }
-    }).catch(() => {}).finally(() => {
+    }).catch(() => {
+      setMessages([{ role: 'system', content: 'Could not load this folder. Please try again.', results: [], sql: null }]);
+    }).finally(() => {
       setFolderLoading(false);
     });
   }, [folderId]);
 
   // ── Reset immediately when folder route changes ───────────────────────────
   useEffect(() => {
+    abortStream();
     setFolderDbId(null);
     setFolderLoading(true);
     setMessages([{ role: 'system', content: 'Loading folder…', results: [], sql: null }]);
@@ -108,7 +118,7 @@ export default function FolderChat() {
     setActiveQuestion('');
     setActiveSessionId(null);
     setTableHeightPx(null);
-  }, [folderId]);
+  }, [folderId, abortStream]);
 
   // ── Update welcome message once folder & datasets are resolved ────────────
   useEffect(() => {
@@ -124,6 +134,7 @@ export default function FolderChat() {
 
   // ── Load session ─────────────────────────────────────────────────────────
   const loadSession = async (session: ChatSession) => {
+    abortStream();
     setActiveSessionId(session.id);
     setActiveSql(null);
     setActiveResults([]);
@@ -180,83 +191,73 @@ export default function FolderChat() {
     return history.slice(-(MAX_HISTORY_TURNS * 2));
   };
 
-  const handleSubmit = async (input: string) => {
-    let sessionId = activeSessionId;
-    if (sessionId === null) sessionId = await handleNewChat(input);
+  const updateLastMessage = (update: (last: Message) => Message) => {
+    setMessages(prev => {
+      if (prev.length === 0) return prev;
+      const u = [...prev];
+      u[u.length - 1] = update(u[u.length - 1]);
+      return u;
+    });
+  };
 
-    setMessages(prev => [...prev, { role: 'user', content: input }]);
+  const handleSubmit = async (input: string) => {
+    if (!folderDbId) return;
+    const history = buildHistory(messages);
+
+    abortStream();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setMessages(prev => [
+      ...prev,
+      { role: 'user', content: input },
+      { role: 'system', content: '', isStreaming: true, sql: null, results: [] },
+    ]);
     setIsAsking(true);
     setActiveQuestion(input);
     setActiveSql(null);
-    setMessages(prev => [...prev, { role: 'system', content: '', isStreaming: true, sql: null, results: [] }]);
+
+    const showError = (message: string) =>
+      updateLastMessage(() => ({ role: 'system', content: `Sorry, I couldn't process that. ${message}`, isStreaming: false }));
 
     try {
-      const token = localStorage.getItem('token');
-      const response = await fetch(`${API_BASE}/datasets/folder/${folderDbId}/ask`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      let sessionId = activeSessionId;
+      if (sessionId === null) sessionId = await handleNewChat(input);
+      if (controller.signal.aborted) return;
+
+      await streamAsk(
+        `/datasets/folder/${folderDbId}/ask`,
+        { question: input, history, session_id: sessionId },
+        {
+          onSql: sql => {
+            setActiveSql(sql);
+            updateLastMessage(last => ({ ...last, sql }));
+          },
+          onToken: token => updateLastMessage(last => ({ ...last, content: last.content + token })),
+          onDone: payload => {
+            setActiveResults(payload.results ?? []);
+            updateLastMessage(last => ({ ...last, isStreaming: false, results: payload.results ?? [] }));
+            refreshSessions();
+          },
+          onError: showError,
         },
-        body: JSON.stringify({ question: input, history: buildHistory(messages), session_id: sessionId }),
-      });
-
-      if (!response.ok || !response.body) {
-        const errorData = await response.json().catch(() => ({ detail: 'Unknown error' }));
-        setMessages(prev => {
-          const updated = [...prev];
-          updated[updated.length - 1] = { role: 'system', content: `Sorry, I couldn't process that. ${errorData.detail || ''}`, isStreaming: false };
-          return updated;
-        });
-        return;
-      }
-
-      const reader = response.body.getReader();
-      readerRef.current = reader;
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const rawData = line.slice(6).trim();
-          if (!rawData) continue;
-          const eventLine = lines[lines.indexOf(line) - 1] ?? '';
-          const eventType = eventLine.startsWith('event: ') ? eventLine.slice(7).trim() : 'token';
-          try {
-            const payload = JSON.parse(rawData);
-            if (eventType === 'sql') {
-              setActiveSql(payload);
-              setMessages(prev => { const u = [...prev]; u[u.length - 1] = { ...u[u.length - 1], sql: payload }; return u; });
-            } else if (eventType === 'token') {
-              setMessages(prev => { const u = [...prev]; const l = u[u.length - 1]; u[u.length - 1] = { ...l, content: l.content + payload }; return u; });
-            } else if (eventType === 'done') {
-              setActiveResults(payload.results ?? []);
-              setMessages(prev => { const u = [...prev]; u[u.length - 1] = { ...u[u.length - 1], isStreaming: false, results: payload.results ?? [] }; return u; });
-              queryClient.invalidateQueries({ queryKey: ['chat-sessions', 'folder', String(folderDbId)] });
-            } else if (eventType === 'error') {
-              setMessages(prev => { const u = [...prev]; u[u.length - 1] = { role: 'system', content: `Error: ${payload}`, isStreaming: false }; return u; });
-            }
-          } catch { /* skip */ }
-        }
-      }
+        controller.signal,
+      );
     } catch (err: any) {
-      setMessages(prev => { const u = [...prev]; u[u.length - 1] = { role: 'system', content: `Error: ${err.message ?? ''}`, isStreaming: false }; return u; });
+      if (controller.signal.aborted) return;
+      showError(formatApiError(err?.response?.data?.detail) || err?.message || '');
     } finally {
-      setIsAsking(false);
-      readerRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsAsking(false);
+      }
     }
   };
 
   const handleDeleteSession = async (sessionId: number) => {
     await deleteSession(sessionId);
     if (activeSessionId === sessionId) {
+      abortStream();
       setActiveSessionId(null);
       setMessages([{
         role: 'system',
@@ -268,6 +269,7 @@ export default function FolderChat() {
   };
 
   const handleNewChatButton = () => {
+    abortStream();
     setActiveSessionId(null);
     setMessages([{
       role: 'system',
@@ -309,7 +311,7 @@ export default function FolderChat() {
         )}
 
         <MessageList messages={messages} isLoading={isAsking} />
-        <ChatInput onSubmit={handleSubmit} isLoading={isAsking || folderLoading} />
+        <ChatInput onSubmit={handleSubmit} isLoading={isAsking || folderLoading || !folderDbId} />
         <ChatSessionPanel
           sessions={sessions}
           activeSessionId={activeSessionId}

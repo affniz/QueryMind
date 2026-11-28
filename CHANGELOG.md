@@ -18,6 +18,18 @@ Versions correspond to project milestones rather than strict semantic releases.
 - Mid-stream errors return a generic message instead of the raw exception
 
 ### Fixed
+- **Folder chat history works.** One chats router was mounted under three prefixes, so `/folders/{id}/chats` was handled as a *dataset* lookup: creating a folder chat failed with "Dataset not found" (and the first question was never sent), or silently attached the session to an unrelated dataset with the same id. Split into dataset-, folder- and session-scoped routers, which also removes stray routes such as `PATCH /datasets/{session_id}`
+- Answers served from the cache are now saved to the chat session; previously a new chat asking a previously asked question stayed empty
+- The answer cache key now covers the tables and relationships in scope, so moving datasets between folders or editing relationships can't return a stale answer
+- CSV column types are inferred from every row instead of the first 1000: a blank in an integer column (or text in a numeric one) after row 1000 no longer fails the upload with a 500, a column that is only empty in the first 1000 rows is no longer rejected, and mixed columns keep values exactly as written
+- Uploads: `.CSV` (any case) accepted, a column named `_record_id` gives a clear 400, malformed rows anywhere give a 400 instead of a 500, and `row_count` counts rows rather than lines
+- Streaming answers: a proper SSE parser replaces the per-chunk one, which dropped the results and appended `[object Object]` to the answer when a network read split an event from its data
+- Switching dataset, chat or page mid-answer cancels the stream instead of writing its tokens into the new view
+- An expired or invalid session now signs out and returns to the login page with a notice, instead of every request failing
+- The results table shows rows exactly as returned; it used to merge rows sharing a first-column value, misaligning the other columns
+- The chat history list refreshes after each answer (it invalidated the wrong query key)
+- Frontend calls `/folders/` and `/datasets/` directly instead of relying on a trailing-slash redirect, which can break behind an HTTPS proxy
+- Upload errors show the server's reason; re-selecting the same file uploads it again; chart axis labels handle null values
 - `_record_id` no longer appears in results of non-cached answers
 - `setup_readonly` no longer re-grants the read-only role access to every table; it now takes the role name and password from `READONLY_DATABASE_URL` and works with `postgresql+psycopg://` URLs
 
