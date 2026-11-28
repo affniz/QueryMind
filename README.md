@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/affniz/QueryMind/actions/workflows/ci.yml/badge.svg)](https://github.com/affniz/QueryMind/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/python-3.13-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.14-blue.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/node-20+-green.svg)](https://nodejs.org/)
 
 QueryMind is a full-stack application that lets you upload CSVs and ask plain-English questions about your data through a React UI. It uses a large language model to convert natural language into SQL, executes the query safely against your data, and streams the answer back in real time — no SQL knowledge required.
@@ -104,7 +104,7 @@ sequenceDiagram
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.14 (the version the Docker image and CI use; the pinned dependencies need at least 3.11)
 - PostgreSQL running locally
 - Redis running locally
 - Groq API key (free at [console.groq.com](https://console.groq.com))
@@ -164,7 +164,7 @@ ACCESS_TOKEN_EXPIRE_MINUTES=60
 
 > **Docker note:** When running via Docker, `DATABASE_URL` and `READONLY_DATABASE_URL` are built automatically by `docker-compose.yml` — you only need `DB_USER`, `DB_PASSWORD`, `DB_NAME`, and the other variables above.
 
-> **`GROQ_MODEL`** — any model available on your Groq account can be used here (e.g. `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`, `mixtral-8x7b-32768`). There is no hardcoded fallback; this field is required.
+> **`GROQ_MODEL`** — any model available on your Groq account can be used here (e.g. `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`); see Groq's [supported models](https://console.groq.com/docs/models) and [deprecations](https://console.groq.com/docs/deprecations). There is no hardcoded fallback; this field is required, and `docker compose` refuses to start without it.
 
 ### Run
 
@@ -270,6 +270,27 @@ docker-compose down
 ```bash
 docker-compose down -v
 ```
+
+### Upgrading an existing Docker setup
+
+Earlier versions of `docker-compose.yml` mounted the database volume one directory too high. Postgres actually kept its data in an anonymous volume, and `docker-compose down` threw that away. The database now lives in a named volume, `pgdata`, and survives `down`/`up`.
+
+If your current setup has data you want to keep, export it **before** pulling this change, while the old containers are still running:
+
+```bash
+docker-compose exec db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges' > backup.sql
+```
+
+Then pull the update and restore into the new volume:
+
+```bash
+docker-compose down
+docker-compose up -d db
+docker-compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backup.sql
+docker-compose up --build
+```
+
+The dump leaves out database roles; the app container re-creates the read-only and per-user reader roles when it starts. If you had already run `docker-compose down` on the old setup, that data is gone. The old volume is no longer used. `docker volume ls` lists it as `<project>_postgres_data`, and you can remove it with `docker volume rm`.
 
 ## Deploying to Render
 

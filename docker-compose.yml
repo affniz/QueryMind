@@ -6,7 +6,11 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD}
       POSTGRES_DB: ${DB_NAME}
     volumes:
-      - postgres_data:/var/lib/postgresql
+      # Must be PGDATA itself: postgres:16 declares VOLUME /var/lib/postgresql/data, so the old
+      # mount on the parent left the data in an anonymous volume that `docker compose down`
+      # discarded. New volume name because the old one can't be reused as PGDATA (initdb
+      # refuses its leftover data/ directory). See README > Upgrading an existing Docker setup.
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 10s
@@ -36,7 +40,7 @@ services:
       READONLY_DATABASE_URL: postgresql+psycopg://${READONLY_DB_USER}:${READONLY_DB_PASSWORD}@db/${DB_NAME}
       REDIS_URL: redis://redis:6379
       GROQ_API_KEY: ${GROQ_API_KEY}
-      GROQ_MODEL: ${GROQ_MODEL:-llama3-70b-8192}
+      GROQ_MODEL: ${GROQ_MODEL:?Set GROQ_MODEL in .env, e.g. openai/gpt-oss-120b}
       SECRET_KEY: ${SECRET_KEY}
       ALGORITHM: ${ALGORITHM:-HS256}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
@@ -54,4 +58,4 @@ services:
       - app
 
 volumes:
-  postgres_data: {}
+  pgdata: {}

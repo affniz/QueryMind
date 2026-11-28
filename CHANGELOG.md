@@ -31,7 +31,12 @@ Versions correspond to project milestones rather than strict semantic releases.
 - Frontend calls `/folders/` and `/datasets/` directly instead of relying on a trailing-slash redirect, which can break behind an HTTPS proxy
 - Upload errors show the server's reason; re-selecting the same file uploads it again; chart axis labels handle null values
 - `_record_id` no longer appears in results of non-cached answers
+- **Docker Compose no longer loses the database on `down`.** The volume was mounted at `/var/lib/postgresql`, but `postgres:16` keeps its data in `/var/lib/postgresql/data`, a separately declared volume, so data sat in an anonymous volume that `docker compose down` discarded. It is now mounted at PGDATA under a new volume name, `pgdata`; see *Upgrading an existing Docker setup* in the README to carry data over
+- Docker Compose and the Render blueprint no longer default `GROQ_MODEL` to `llama3-70b-8192`, which Groq shut down on 2025-08-30 (every question would fail). Compose now refuses to start without it, and Render prompts for it like `GROQ_API_KEY`. The README no longer suggests the retired `mixtral-8x7b-32768`
 - `setup_readonly` no longer re-grants the read-only role access to every table; it now takes the role name and password from `READONLY_DATABASE_URL` and works with `postgresql+psycopg://` URLs
+
+### Changed
+- CI runs on Python 3.14, the version the Docker image ships, instead of 3.13; the README's badge and prerequisites now say 3.14 (it previously claimed 3.10+, below the 3.11 minimum of the pinned pandas)
 
 ### Removed
 - Unused duplicate `ask_question` implementation (including debug `print` statements) from `app/routers/ask.py`
