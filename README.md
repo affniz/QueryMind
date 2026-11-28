@@ -39,7 +39,7 @@ graph TD
 - **SQLAlchemy 2.0** — ORM and query execution
 - **psycopg** — PostgreSQL driver (used for high-speed bulk COPY ingestion)
 - **Groq** — LLM provider for Text-to-SQL and answer generation (model configurable via `GROQ_MODEL`)
-- **sqlparse** — SQL safety validation (allowlist + statement-type enforcement)
+- **sqlglot** — SQL parsing and validation of LLM-generated queries (full syntax tree, table + function allowlists)
 - **Redis** — response caching (24-hour TTL per user/dataset/question)
 - **Alembic** — database migrations
 - **Pandas** — CSV parsing
@@ -51,15 +51,23 @@ graph TD
 
 ## Security
 
-QueryMind applies two independent layers of protection against SQL injection attacks, including AI-driven prompt injection:
+Users write the questions, so anything the LLM can be talked into writing has to be treated as untrusted SQL. QueryMind contains it with two independent layers, and tenant isolation does not depend on the first one.
 
-1. **SQL Guard (`sqlparse`)** — Before any query reaches the database, it is parsed and validated:
-   - Only `SELECT` statements are permitted; `DROP`, `DELETE`, `INSERT`, `UPDATE`, etc. are blocked
-   - Multi-statement attacks (e.g. `SELECT ...; DROP TABLE ...`) are rejected
-   - All referenced tables are extracted from the AST and checked against an allowlist of the user's own datasets — system tables such as `users` are inaccessible
-   - `WITH ... AS` CTEs are fully supported and validated
+1. **SQL guard (`sqlglot`)** — every generated query is parsed into a full Postgres syntax tree and every node is inspected, so nothing hides in a `WHERE` clause, select list, function argument, subquery or CTE:
+   - Exactly one read-only query (`SELECT`, set operations, CTEs). DML/DDL anywhere in the tree (including data-modifying CTEs), `SELECT INTO`, `FOR UPDATE`, `SET`, `COPY` and multi-statement input are rejected
+   - Every table reference must be one of the caller's own datasets (or a CTE defined in an enclosing scope); `pg_catalog`, `information_schema` and other schemas are rejected
+   - Standard SQL functions are allowed; Postgres-specific functions must be on an explicit allowlist of pure functions, which blocks dynamic-SQL and privileged functions such as `query_to_xml`, `set_config`, `pg_sleep`, `pg_read_file`, `lo_import` and `dblink`
+   - The SQL that runs is regenerated from the validated tree, so the database executes exactly what was checked
 
-2. **Read-only database connection** — All LLM-generated queries execute through a dedicated `readonly_user` PostgreSQL role provisioned automatically via Alembic migration. Even if a query somehow bypassed the guard, the database role itself has no write permissions and no access to system tables.
+2. **Per-user database sandbox** ([`app/db_roles.py`](app/db_roles.py)) — enforced by Postgres itself:
+   - The read-only login role (`READONLY_DATABASE_URL`) holds **no** table privileges and inherits none
+   - Each dataset owner gets a `NOLOGIN` reader role with `SELECT` on only their own dataset tables — not `users`, not chat history, not other users' data
+   - Every query runs in a `READ ONLY` transaction that switches to the caller's reader role and sets `statement_timeout` (`QUERY_TIMEOUT_MS`, default 15s); all of this is transaction-local, so nothing leaks between pooled connections
+   - Queries run in a worker thread, so a slow query cannot stall the server for other users
+
+   Provisioning is idempotent: it runs in the `alembic upgrade head` migration chain and again at container start via `python -m app.setup_readonly`. The `DATABASE_URL` role needs the `CREATEROLE` privilege.
+
+Other protections: results are capped at 100 rows, `/ask` is rate-limited per user, repeated failed logins are throttled per client and email (`LOGIN_RATE_LIMIT_*`), and cached answers are only served after the dataset ownership check and are purged when a dataset is deleted.
 
 ## Authentication
 
@@ -134,6 +142,9 @@ Create a `.env` file in the project root. For local development (no Docker):
 | `SECRET_KEY` | ✅ Yes | — | Random secret used to sign JWT tokens. Generate with `openssl rand -hex 32`. |
 | `ALGORITHM` | No | `HS256` | JWT signing algorithm. |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | No | `60` | JWT lifetime in minutes. |
+| `QUERY_TIMEOUT_MS` | No | `15000` | Maximum run time for a single LLM-generated query before Postgres cancels it. |
+| `LOGIN_RATE_LIMIT_ATTEMPTS` | No | `10` | Failed logins allowed per client IP + email within the window before further attempts get HTTP 429. |
+| `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | No | `900` | Window for the failed-login limit. |
 
 **Example `.env` for local development:**
 
@@ -162,7 +173,7 @@ alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
-The `alembic upgrade head` step runs database migrations and provisions the `readonly_user` PostgreSQL role automatically.
+The `alembic upgrade head` step runs database migrations and provisions the query sandbox (see [Security](#security)). If you create the read-only role later, or change `READONLY_DATABASE_URL`, run `python -m app.setup_readonly` once to re-provision it.
 
 Visit `http://127.0.0.1:8000/docs` for interactive API documentation.
 

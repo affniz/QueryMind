@@ -3,18 +3,21 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, AsyncIterator, Iterable, Optional
 
+import psycopg
 import redis as redis_lib
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from groq import Groq
-from sqlalchemy import select, text
+from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth import get_current_user
 from app.database import get_db, get_readonly_db
+from app.db_roles import QuerySandboxError, run_readonly_query
 from app.models import Dataset, Folder, Relationship, User, ChatSession, ChatMessage
 from app.rate_limiter import check_rate_limit
 from app.schemas import AskRequest
@@ -30,6 +33,11 @@ client = Groq(api_key=settings.GROQ_API_KEY)
 # Maximum number of past conversation turns to include in the LLM prompt.
 # Each turn is one user question + one assistant answer = 2 messages.
 _MAX_HISTORY_TURNS = 3
+
+# Hard cap on rows returned by any LLM-generated query.
+_RESULT_ROW_LIMIT = 100
+
+_CACHE_TTL_SECONDS = 86400
 
 
 def clean_sql(sql: str) -> str:
@@ -182,6 +190,240 @@ async def _generate_sql(
     return raw.strip()
 
 
+# ---------------------------------------------------------------------------
+# Shared pipeline: SQL generation → validation → sandboxed execution → answer
+# ---------------------------------------------------------------------------
+
+def _history_hash(request: AskRequest) -> str:
+    return hashlib.md5(
+        json.dumps([h.model_dump() for h in request.history], sort_keys=True).encode()
+    ).hexdigest()[:8]
+
+
+def _strip_internal_columns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in row.items() if k != "_record_id"} for row in rows]
+
+
+def _is_statement_timeout(error: DBAPIError) -> bool:
+    return isinstance(getattr(error, "orig", None), psycopg.errors.QueryCanceled)
+
+
+async def _generate_and_run_sql(
+    *,
+    schema_prompt: str,
+    request: AskRequest,
+    allowed_tables: set[str],
+    readonly_db: Session,
+    user_id: int,
+    irrelevant_detail: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Ask the LLM for SQL, validate it and run it in the user's sandbox, with retries."""
+    last_error: str | None = None
+    previous_sql: str | None = None
+
+    for attempt in range(settings.MAX_SQL_RETRIES):
+        try:
+            raw_sql = await _generate_sql(
+                schema_prompt,
+                request.question,
+                request.history,
+                error_context=last_error,
+                previous_sql=previous_sql,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            last_error = str(e)
+            logger.warning("Attempt %d — SQL generation failed: %s", attempt + 1, e)
+            continue
+
+        if raw_sql.strip() == "IRRELEVANT":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=irrelevant_detail)
+
+        candidate_sql = clean_sql(raw_sql)
+        previous_sql = candidate_sql
+        logger.info("Attempt %d — generated SQL: %s", attempt + 1, candidate_sql)
+
+        try:
+            candidate_sql = validate_sql(candidate_sql, allowed_tables)
+        except UnsafeSQLError as e:
+            last_error = f"SQL safety validation failed: {e}"
+            logger.warning("Attempt %d — unsafe SQL (%s): %s", attempt + 1, e, candidate_sql)
+            continue
+
+        # Wrap in a hard LIMIT to guard against unbounded LLM-generated queries.
+        safe_query = f"SELECT * FROM ({candidate_sql}) AS _safe_query LIMIT {_RESULT_ROW_LIMIT}"
+        try:
+            # Runs in a worker thread so a slow query never blocks the event loop.
+            rows = await asyncio.to_thread(run_readonly_query, readonly_db, user_id, safe_query)
+        except QuerySandboxError as e:
+            logger.error("Query sandbox unavailable: %s", e)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="The query sandbox is not configured. Run `python -m app.setup_readonly`.",
+            )
+        except DBAPIError as e:
+            if _is_statement_timeout(e):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"The generated query ran longer than {settings.QUERY_TIMEOUT_MS / 1000:g}s "
+                        "and was cancelled. Try a more specific question."
+                    ),
+                )
+            last_error = str(e.orig) if e.orig is not None else str(e)
+            logger.warning("Attempt %d — SQL execution failed: %s", attempt + 1, last_error)
+            continue
+
+        return candidate_sql, jsonable_encoder(_strip_internal_columns(rows))
+
+    logger.error(
+        "All %d SQL generation attempts failed. Last error: %s",
+        settings.MAX_SQL_RETRIES,
+        last_error,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Could not generate a valid SQL query after multiple attempts. Please rephrase your question.",
+    )
+
+
+def _read_cache(cache_key: str) -> Optional[dict[str, Any]]:
+    try:
+        cached = cache.get(cache_key)
+        return json.loads(cached) if cached else None
+    except (redis_lib.RedisError, json.JSONDecodeError) as e:
+        logger.warning("Cache read failed: %s", e)
+        return None
+
+
+def _cached_event_stream(cached_data: dict[str, Any]) -> StreamingResponse:
+    async def stream() -> AsyncGenerator[str, None]:
+        yield f"event: sql\ndata: {json.dumps(cached_data['sql_query'])}\n\n"
+        for word in cached_data["answer"].split(" "):
+            yield f"event: token\ndata: {json.dumps(word + ' ')}\n\n"
+            await asyncio.sleep(0)
+        done_payload = {
+            "row_count": cached_data["row_count"],
+            "results": _strip_internal_columns(cached_data["results"]),
+            "cached": True,
+        }
+        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+async def _iterate_in_thread(iterable: Iterable[Any]) -> AsyncIterator[Any]:
+    """Iterate a blocking iterator (the Groq stream) without blocking the event loop."""
+    iterator = iter(iterable)
+    sentinel = object()
+    while True:
+        item = await asyncio.to_thread(next, iterator, sentinel)
+        if item is sentinel:
+            return
+        yield item
+
+
+def _answer_event_stream(
+    *,
+    request: AskRequest,
+    sql_query: str,
+    results: list[dict[str, Any]],
+    current_user: User,
+    db: Session,
+    cache_key: str,
+) -> StreamingResponse:
+    """SSE stream: sql → token* → done, then persist to the chat session and cache."""
+
+    async def stream() -> AsyncGenerator[str, None]:
+        # 1. Emit the SQL immediately so the frontend can show it before the answer arrives
+        yield f"event: sql\ndata: {json.dumps(sql_query)}\n\n"
+
+        # 2. Stream the answer tokens
+        accumulated_answer: list[str] = []
+        try:
+            llm_stream = await asyncio.to_thread(
+                client.chat.completions.create,
+                model=settings.GROQ_MODEL,
+                messages=[
+                    {"role": "user", "content": build_answer_prompt(request.question, sql_query, results)},
+                ],
+                stream=True,
+            )
+            async for chunk in _iterate_in_thread(llm_stream):
+                delta = chunk.choices[0].delta.content
+                if delta:
+                    accumulated_answer.append(delta)
+                    yield f"event: token\ndata: {json.dumps(delta)}\n\n"
+        except Exception as e:
+            logger.error("Streaming answer generation failed: %s", e, exc_info=True)
+            message = "The answer could not be generated. Please try again."
+            yield f"event: error\ndata: {json.dumps(message)}\n\n"
+            return
+
+        full_answer = "".join(accumulated_answer)
+
+        # 3. Emit the done event with the full results payload
+        done_payload = {"row_count": len(results), "results": results, "cached": False}
+        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+
+        # 4. Persist messages to the chat session (if a session_id was provided)
+        if request.session_id is not None:
+            try:
+                session = db.execute(
+                    select(ChatSession).where(
+                        ChatSession.id == request.session_id,
+                        ChatSession.user_id == current_user.id,
+                    )
+                ).scalar_one_or_none()
+                if session:
+                    db.add(ChatMessage(session_id=session.id, role="user", content=request.question))
+                    db.add(ChatMessage(
+                        session_id=session.id,
+                        role="assistant",
+                        content=full_answer,
+                        sql=sql_query,
+                        results=results,
+                    ))
+                    # Bump updated_at so the sessions list re-sorts correctly
+                    session.updated_at = func.now()
+                    db.commit()
+            except Exception as e:
+                logger.warning("Failed to persist chat messages to session %s: %s", request.session_id, e)
+
+        # 5. Cache the completed response for 24 hours
+        try:
+            cache_payload = {
+                "question": request.question,
+                "sql_query": sql_query,
+                "answer": full_answer,
+                "row_count": len(results),
+                "results": results,
+            }
+            cache.set(cache_key, json.dumps(jsonable_encoder(cache_payload)), ex=_CACHE_TTL_SECONDS)
+        except Exception as e:
+            logger.warning("Redis cache write failed: %s", e)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+def _load_relationships(db: Session, dataset_ids: list[int]) -> list[Relationship]:
+    return list(db.execute(
+        select(Relationship)
+        .options(
+            selectinload(Relationship.source_dataset),
+            selectinload(Relationship.target_dataset),
+        )
+        .where(
+            Relationship.source_dataset_id.in_(dataset_ids),
+            Relationship.target_dataset_id.in_(dataset_ids),
+        )
+    ).scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Dataset-scoped ask endpoint
+# ---------------------------------------------------------------------------
 
 @router.post("/{dataset_id}/ask")
 async def ask_question(
@@ -200,39 +442,7 @@ async def ask_question(
     - event: done     — JSON payload with results + row_count
     - event: error    — error detail string if answer generation fails mid-stream
     """
-    # --- Cache lookup ---
-    # Include a hash of the history so that the same question asked in a
-    # different conversational context does not return a stale cached answer.
-    history_hash = hashlib.md5(
-        json.dumps([h.model_dump() for h in request.history], sort_keys=True).encode()
-    ).hexdigest()[:8]
-    cache_key = f"query:{current_user.id}:{dataset_id}:{request.question.strip().lower()}:{history_hash}"
-
-    try:
-        cached = cache.get(cache_key)
-        if cached:
-            cached_data = json.loads(cached)
-
-            async def _stream_cached() -> AsyncGenerator[str, None]:
-                yield f"event: sql\ndata: {json.dumps(cached_data['sql_query'])}\n\n"
-                for word in cached_data["answer"].split(" "):
-                    yield f"event: token\ndata: {json.dumps(word + ' ')}\n\n"
-                    await asyncio.sleep(0)
-                done_payload = {
-                    "row_count": cached_data["row_count"],
-                    "results": [
-                        {k: v for k, v in row.items() if k != "_record_id"}
-                        for row in cached_data["results"]
-                    ],
-                    "cached": True,
-                }
-                yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
-
-            return StreamingResponse(_stream_cached(), media_type="text/event-stream")
-    except (redis_lib.RedisError, json.JSONDecodeError) as e:
-        logger.warning("Cache read failed: %s", e)
-
-    # --- Fetch dataset + relationships ---
+    # Authorise first: a cached answer must never outlive access to the dataset.
     dataset = db.execute(
         select(Dataset).where(Dataset.id == dataset_id, Dataset.user_id == current_user.id)
     ).scalar_one_or_none()
@@ -242,27 +452,28 @@ async def ask_question(
             detail=f"Dataset with id {dataset_id} not found",
         )
 
+    # Include a hash of the history so that the same question asked in a
+    # different conversational context does not return a stale cached answer.
+    cache_key = (
+        f"query:{current_user.id}:{dataset_id}:"
+        f"{request.question.strip().lower()}:{_history_hash(request)}"
+    )
+    cached_data = _read_cache(cache_key)
+    if cached_data:
+        return _cached_event_stream(cached_data)
+
     all_datasets = db.execute(
         select(Dataset).where(Dataset.user_id == current_user.id)
     ).scalars().all()
 
     # Scope the LLM context to only the datasets in the same folder.
+    # If the frontend sends folder_dataset_ids, restrict to those IDs only
+    # (always keeping the target dataset itself).
     if request.folder_dataset_ids is not None:
         allowed_folder_ids = set(request.folder_dataset_ids) | {dataset_id}
         all_datasets = [ds for ds in all_datasets if ds.id in allowed_folder_ids]
 
-    owned_ids = [ds.id for ds in all_datasets]
-    relationships = db.execute(
-        select(Relationship)
-        .options(
-            selectinload(Relationship.source_dataset),
-            selectinload(Relationship.target_dataset),
-        )
-        .where(
-            Relationship.source_dataset_id.in_(owned_ids),
-            Relationship.target_dataset_id.in_(owned_ids),
-        )
-    ).scalars().all()
+    relationships = _load_relationships(db, [ds.id for ds in all_datasets])
 
     try:
         schema_prompt = build_schema_prompt(dataset, all_datasets, relationships)
@@ -272,130 +483,27 @@ async def ask_question(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An internal error occurred while building the query context. Please try again.",
         )
-    allowed_tables = {ds.table_name.lower() for ds in all_datasets}
 
-    # --- SQL generation with retry loop ---
-    sql_query: str | None = None
-    results: list[dict[str, Any]] | None = None
-    last_error: str | None = None
-    previous_sql: str | None = None
+    sql_query, results = await _generate_and_run_sql(
+        schema_prompt=schema_prompt,
+        request=request,
+        allowed_tables={ds.table_name.lower() for ds in all_datasets},
+        readonly_db=readonly_db,
+        user_id=current_user.id,
+        irrelevant_detail=(
+            "Your question does not appear to be relevant to this dataset. "
+            f"Please visit /datasets/{dataset_id} to see the dataset."
+        ),
+    )
 
-    for attempt in range(settings.MAX_SQL_RETRIES):
-        try:
-            raw_sql = await _generate_sql(
-                schema_prompt,
-                request.question,
-                request.history,
-                error_context=last_error,
-                previous_sql=previous_sql,
-            )
-
-            if raw_sql.strip() == "IRRELEVANT":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        f"Your question does not appear to be relevant to this dataset. "
-                        f"Please visit /datasets/{dataset_id} to see the dataset."
-                    ),
-                )
-
-            candidate_sql = clean_sql(raw_sql)
-            previous_sql = candidate_sql
-            logger.info("Attempt %d — generated SQL: %s", attempt + 1, candidate_sql)
-
-            try:
-                candidate_sql = validate_sql(candidate_sql, allowed_tables)
-            except UnsafeSQLError as e:
-                last_error = f"SQL safety validation failed: {e}"
-                logger.warning("Attempt %d — unsafe SQL (%s): %s", attempt + 1, e, candidate_sql)
-                continue
-
-            # Wrap in a hard LIMIT to guard against unbounded LLM-generated queries
-            safe_query = f"SELECT * FROM ({candidate_sql}) AS _safe_query LIMIT 100"
-            raw_results = readonly_db.execute(text(safe_query)).mappings().all()
-            results = jsonable_encoder([dict(row) for row in raw_results])
-            sql_query = candidate_sql
-            break  # success
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            last_error = str(e)
-            logger.warning("Attempt %d — SQL execution failed: %s", attempt + 1, e)
-            try:
-                readonly_db.rollback()
-            except Exception:
-                pass
-
-    if sql_query is None or results is None:
-        logger.error(
-            "All %d SQL generation attempts failed. Last error: %s",
-            settings.MAX_SQL_RETRIES,
-            last_error,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not generate a valid SQL query after multiple attempts. Please rephrase your question.",
-        )
-
-    # --- Streaming answer generation ---
-    async def _event_stream() -> AsyncGenerator[str, None]:
-        yield f"event: sql\ndata: {json.dumps(sql_query)}\n\n"
-
-        accumulated_answer: list[str] = []
-        try:
-            stream = await asyncio.to_thread(
-                client.chat.completions.create,
-                model=settings.GROQ_MODEL,
-                messages=[
-                    {"role": "user", "content": build_answer_prompt(request.question, sql_query, results)},
-                ],
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    accumulated_answer.append(delta)
-                    yield f"event: token\ndata: {json.dumps(delta)}\n\n"
-        except Exception as e:
-            logger.error("Streaming answer generation failed: %s", e, exc_info=True)
-            yield f"event: error\ndata: {json.dumps(str(e))}\n\n"
-            return
-
-        full_answer = "".join(accumulated_answer)
-        done_payload = {"row_count": len(results), "results": results, "cached": False}
-        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
-
-        if request.session_id is not None:
-            try:
-                session = db.execute(
-                    select(ChatSession).where(
-                        ChatSession.id == request.session_id,
-                        ChatSession.user_id == current_user.id,
-                    )
-                ).scalar_one_or_none()
-                if session:
-                    db.add(ChatMessage(session_id=session.id, role="user", content=request.question))
-                    db.add(ChatMessage(session_id=session.id, role="assistant", content=full_answer, sql=sql_query, results=results))
-                    from sqlalchemy import func as sqlfunc
-                    session.updated_at = sqlfunc.now()
-                    db.commit()
-            except Exception as e:
-                logger.warning("Failed to persist chat messages to session %s: %s", request.session_id, e)
-
-        try:
-            cache_payload = {
-                "question": request.question,
-                "sql_query": sql_query,
-                "answer": full_answer,
-                "row_count": len(results),
-                "results": results,
-            }
-            cache.set(cache_key, json.dumps(jsonable_encoder(cache_payload)), ex=86400)
-        except Exception as e:
-            logger.warning("Redis cache write failed: %s", e)
-
-    return StreamingResponse(_event_stream(), media_type="text/event-stream")
+    return _answer_event_stream(
+        request=request,
+        sql_query=sql_query,
+        results=results,
+        current_user=current_user,
+        db=db,
+        cache_key=cache_key,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -416,14 +524,12 @@ async def ask_folder(
     The LLM sees every table in the folder and may JOIN freely.
     Returns the same SSE stream as the dataset ask endpoint.
     """
-    # Verify folder ownership
     folder = db.execute(
         select(Folder).where(Folder.id == folder_id, Folder.user_id == current_user.id)
     ).scalar_one_or_none()
     if not folder:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Folder not found.")
 
-    # Load all datasets in the folder
     all_datasets = db.execute(
         select(Dataset).where(Dataset.folder_id == folder_id, Dataset.user_id == current_user.id)
     ).scalars().all()
@@ -434,18 +540,15 @@ async def ask_folder(
             detail="This folder has no datasets. Please upload a CSV first.",
         )
 
-    owned_ids = [ds.id for ds in all_datasets]
-    relationships = db.execute(
-        select(Relationship)
-        .options(
-            selectinload(Relationship.source_dataset),
-            selectinload(Relationship.target_dataset),
-        )
-        .where(
-            Relationship.source_dataset_id.in_(owned_ids),
-            Relationship.target_dataset_id.in_(owned_ids),
-        )
-    ).scalars().all()
+    cache_key = (
+        f"folder_query:{current_user.id}:{folder_id}:"
+        f"{request.question.strip().lower()}:{_history_hash(request)}"
+    )
+    cached_data = _read_cache(cache_key)
+    if cached_data:
+        return _cached_event_stream(cached_data)
+
+    relationships = _load_relationships(db, [ds.id for ds in all_datasets])
 
     try:
         # target_dataset=None → folder-scoped prompt
@@ -454,358 +557,20 @@ async def ask_folder(
         logger.error("Failed to build folder schema prompt: %s", e, exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error building query context.")
 
-    allowed_tables = {ds.table_name.lower() for ds in all_datasets}
-    cache_key = (
-        f"folder_query:{current_user.id}:{folder_id}:{request.question.strip().lower()}:"
-        + hashlib.md5(json.dumps([h.model_dump() for h in request.history], sort_keys=True).encode()).hexdigest()[:8]
+    sql_query, results = await _generate_and_run_sql(
+        schema_prompt=schema_prompt,
+        request=request,
+        allowed_tables={ds.table_name.lower() for ds in all_datasets},
+        readonly_db=readonly_db,
+        user_id=current_user.id,
+        irrelevant_detail="Your question does not appear to be relevant to this folder's data.",
     )
 
-    # Cache hit
-    try:
-        cached = cache.get(cache_key)
-        if cached:
-            cached_data = json.loads(cached)
-            async def _stream_cached_folder() -> AsyncGenerator[str, None]:
-                yield f"event: sql\ndata: {json.dumps(cached_data['sql_query'])}\n\n"
-                for word in cached_data["answer"].split(" "):
-                    yield f"event: token\ndata: {json.dumps(word + ' ')}\n\n"
-                    await asyncio.sleep(0)
-                yield f"event: done\ndata: {json.dumps({'row_count': cached_data['row_count'], 'results': cached_data['results'], 'cached': True})}\n\n"
-            return StreamingResponse(_stream_cached_folder(), media_type="text/event-stream")
-    except (redis_lib.RedisError, json.JSONDecodeError) as e:
-        logger.warning("Folder cache read failed: %s", e)
-
-    # SQL generation with retry
-    sql_query: str | None = None
-    results: list[dict[str, Any]] | None = None
-    last_error: str | None = None
-    previous_sql: str | None = None
-
-    for attempt in range(settings.MAX_SQL_RETRIES):
-        try:
-            raw_sql = await _generate_sql(
-                schema_prompt, request.question, request.history,
-                error_context=last_error, previous_sql=previous_sql,
-            )
-            if raw_sql.strip() == "IRRELEVANT":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Your question does not appear to be relevant to this folder's data.",
-                )
-            candidate_sql = clean_sql(raw_sql)
-            previous_sql = candidate_sql
-            logger.info("Folder attempt %d — generated SQL: %s", attempt + 1, candidate_sql)
-            try:
-                candidate_sql = validate_sql(candidate_sql, allowed_tables)
-            except UnsafeSQLError as e:
-                last_error = f"SQL safety validation failed: {e}"
-                continue
-            safe_query = f"SELECT * FROM ({candidate_sql}) AS _safe_query LIMIT 100"
-            raw_results = readonly_db.execute(text(safe_query)).mappings().all()
-            results = jsonable_encoder([dict(row) for row in raw_results])
-            sql_query = candidate_sql
-            break
-        except HTTPException:
-            raise
-        except Exception as e:
-            last_error = str(e)
-            logger.warning("Folder attempt %d — SQL execution failed: %s", attempt + 1, e)
-            try:
-                readonly_db.rollback()
-            except Exception:
-                pass
-
-    if sql_query is None or results is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not generate a valid SQL query after multiple attempts. Please rephrase your question.",
-        )
-
-    async def _folder_event_stream() -> AsyncGenerator[str, None]:
-        yield f"event: sql\ndata: {json.dumps(sql_query)}\n\n"
-
-        accumulated_answer: list[str] = []
-        try:
-            stream = await asyncio.to_thread(
-                client.chat.completions.create,
-                model=settings.GROQ_MODEL,
-                messages=[{"role": "user", "content": build_answer_prompt(request.question, sql_query, results)}],
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    accumulated_answer.append(delta)
-                    yield f"event: token\ndata: {json.dumps(delta)}\n\n"
-        except Exception as e:
-            logger.error("Folder streaming answer failed: %s", e, exc_info=True)
-            yield f"event: error\ndata: {json.dumps(str(e))}\n\n"
-            return
-
-        full_answer = "".join(accumulated_answer)
-        yield f"event: done\ndata: {json.dumps({'row_count': len(results), 'results': results, 'cached': False})}\n\n"
-
-        # Persist to session
-        if request.session_id is not None:
-            try:
-                session = db.execute(
-                    select(ChatSession).where(
-                        ChatSession.id == request.session_id,
-                        ChatSession.user_id == current_user.id,
-                    )
-                ).scalar_one_or_none()
-                if session:
-                    db.add(ChatMessage(session_id=session.id, role="user", content=request.question))
-                    db.add(ChatMessage(session_id=session.id, role="assistant", content=full_answer, sql=sql_query, results=results))
-                    from sqlalchemy import func as sqlfunc
-                    session.updated_at = sqlfunc.now()
-                    db.commit()
-            except Exception as e:
-                logger.warning("Failed to persist folder chat messages: %s", e)
-
-        try:
-            cache.set(cache_key, json.dumps(jsonable_encoder({
-                "question": request.question, "sql_query": sql_query,
-                "answer": full_answer, "row_count": len(results), "results": results,
-            })), ex=86400)
-        except Exception as e:
-            logger.warning("Folder cache write failed: %s", e)
-
-    return StreamingResponse(_folder_event_stream(), media_type="text/event-stream")
-
-async def ask_question(
-    dataset_id: int,
-    request: AskRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-    readonly_db: Session = Depends(get_readonly_db),
-    _: None = Depends(check_rate_limit),
-):
-    """Ask a plain-English question about a dataset.
-
-    Returns a Server-Sent Events (SSE) stream with the following events:
-    - event: sql      — the generated SQL query (emitted before execution)
-    - event: token    — individual answer tokens streamed in real-time
-    - event: done     — JSON payload with results + row_count
-    - event: error    — error detail string if answer generation fails mid-stream
-    """
-    # --- Cache lookup ---
-    # Include a hash of the history so that the same question asked in a
-    # different conversational context does not return a stale cached answer.
-    history_hash = hashlib.md5(
-        json.dumps([h.model_dump() for h in request.history], sort_keys=True).encode()
-    ).hexdigest()[:8]
-    cache_key = f"query:{current_user.id}:{dataset_id}:{request.question.strip().lower()}:{history_hash}"
-
-    try:
-        cached = cache.get(cache_key)
-        if cached:
-            cached_data = json.loads(cached)
-
-            async def _stream_cached() -> AsyncGenerator[str, None]:
-                yield f"event: sql\ndata: {json.dumps(cached_data['sql_query'])}\n\n"
-                for word in cached_data["answer"].split(" "):
-                    yield f"event: token\ndata: {json.dumps(word + ' ')}\n\n"
-                    await asyncio.sleep(0)
-                done_payload = {
-                    "row_count": cached_data["row_count"],
-                    "results": cached_data["results"],
-                    "cached": True,
-                }
-                yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
-
-            return StreamingResponse(_stream_cached(), media_type="text/event-stream")
-    except (redis_lib.RedisError, json.JSONDecodeError) as e:
-        logger.warning("Cache read failed: %s", e)
-
-    # --- Fetch dataset + relationships ---
-    dataset = db.execute(
-        select(Dataset).where(Dataset.id == dataset_id, Dataset.user_id == current_user.id)
-    ).scalar_one_or_none()
-    if not dataset:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Dataset with id {dataset_id} not found",
-        )
-
-    all_datasets = db.execute(
-        select(Dataset).where(Dataset.user_id == current_user.id)
-    ).scalars().all()
-
-    # Scope the LLM context to only the datasets in the same folder.
-    # If the frontend sends folder_dataset_ids, restrict to those IDs only
-    # (always keeping the target dataset itself). This prevents the AI from
-    # seeing or querying tables that belong to a different folder.
-    if request.folder_dataset_ids is not None:
-        allowed_folder_ids = set(request.folder_dataset_ids) | {dataset_id}
-        all_datasets = [ds for ds in all_datasets if ds.id in allowed_folder_ids]
-
-    owned_ids = [ds.id for ds in all_datasets]
-    relationships = db.execute(
-        select(Relationship)
-        .options(
-            selectinload(Relationship.source_dataset),
-            selectinload(Relationship.target_dataset),
-        )
-        .where(
-            Relationship.source_dataset_id.in_(owned_ids),
-            Relationship.target_dataset_id.in_(owned_ids),
-        )
-    ).scalars().all()
-
-    try:
-        schema_prompt = build_schema_prompt(dataset, all_datasets, relationships)
-    except Exception as e:
-        logger.error("Failed to build schema prompt: %s", e, exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="An internal error occurred while building the query context. Please try again.",
-        )
-    allowed_tables = {ds.table_name.lower() for ds in all_datasets}
-
-    # --- SQL generation with retry loop ---
-    print(f"DEBUG: allowed_tables={allowed_tables}")
-    print(f"DEBUG: schema_prompt={schema_prompt}")
-    sql_query: str | None = None
-    results: list[dict[str, Any]] | None = None
-    last_error: str | None = None
-    previous_sql: str | None = None
-
-    for attempt in range(settings.MAX_SQL_RETRIES):
-        try:
-            raw_sql = await _generate_sql(
-                schema_prompt,
-                request.question,
-                request.history,
-                error_context=last_error,
-                previous_sql=previous_sql,
-            )
-
-            if raw_sql.strip() == "IRRELEVANT":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=(
-                        f"Your question does not appear to be relevant to this dataset. "
-                        f"Please visit /datasets/{dataset_id} to see the dataset."
-                    ),
-                )
-
-            candidate_sql = clean_sql(raw_sql)
-            previous_sql = candidate_sql
-            logger.info("Attempt %d — generated SQL: %s", attempt + 1, candidate_sql)
-
-            try:
-                candidate_sql = validate_sql(candidate_sql, allowed_tables)
-            except UnsafeSQLError as e:
-                last_error = f"SQL safety validation failed: {e}"
-                logger.warning("Attempt %d — unsafe SQL (%s): %s", attempt + 1, e, candidate_sql)
-                continue
-
-            # Wrap in a hard LIMIT to guard against unbounded LLM-generated queries
-            safe_query = f"SELECT * FROM ({candidate_sql}) AS _safe_query LIMIT 100"
-            raw_results = readonly_db.execute(text(safe_query)).mappings().all()
-            results = jsonable_encoder([
-                {k: v for k, v in dict(row).items() if k != "_record_id"}
-                for row in raw_results
-            ])
-            sql_query = candidate_sql
-            break  # success
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            last_error = str(e)
-            logger.warning("Attempt %d — SQL execution failed: %s", attempt + 1, e)
-            # PostgreSQL aborts the session after any error. Roll back so the next
-            # retry attempt starts with a clean transaction.
-            try:
-                readonly_db.rollback()
-            except Exception:
-                pass
-
-    if sql_query is None or results is None:
-        logger.error(
-            "All %d SQL generation attempts failed. Last error: %s",
-            settings.MAX_SQL_RETRIES,
-            last_error,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not generate a valid SQL query after multiple attempts. Please rephrase your question.",
-        )
-
-    # --- Streaming answer generation ---
-    async def _event_stream() -> AsyncGenerator[str, None]:
-        # 1. Emit the SQL immediately so the frontend can show it before the answer arrives
-        yield f"event: sql\ndata: {json.dumps(sql_query)}\n\n"
-
-        # 2. Stream the answer tokens
-        accumulated_answer: list[str] = []
-        try:
-            stream = await asyncio.to_thread(
-                client.chat.completions.create,
-                model=settings.GROQ_MODEL,
-                messages=[
-                    {"role": "user", "content": build_answer_prompt(request.question, sql_query, results)},
-                ],
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    accumulated_answer.append(delta)
-                    yield f"event: token\ndata: {json.dumps(delta)}\n\n"
-        except Exception as e:
-            logger.error("Streaming answer generation failed: %s", e, exc_info=True)
-            yield f"event: error\ndata: {json.dumps(str(e))}\n\n"
-            return
-
-        full_answer = "".join(accumulated_answer)
-
-        # 3. Emit the done event with the full results payload
-        done_payload = {"row_count": len(results), "results": results, "cached": False}
-        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
-
-        # 4. Persist messages to the chat session (if a session_id was provided)
-        if request.session_id is not None:
-            try:
-                session = db.execute(
-                    select(ChatSession).where(
-                        ChatSession.id == request.session_id,
-                        ChatSession.user_id == current_user.id,
-                    )
-                ).scalar_one_or_none()
-                if session:
-                    db.add(ChatMessage(
-                        session_id=session.id,
-                        role="user",
-                        content=request.question,
-                    ))
-                    db.add(ChatMessage(
-                        session_id=session.id,
-                        role="assistant",
-                        content=full_answer,
-                        sql=sql_query,
-                        results=results,
-                    ))
-                    # Bump updated_at so the sessions list re-sorts correctly
-                    from sqlalchemy import func as sqlfunc
-                    session.updated_at = sqlfunc.now()
-                    db.commit()
-            except Exception as e:
-                logger.warning("Failed to persist chat messages to session %s: %s", request.session_id, e)
-
-        # 5. Cache the completed response for 24 hours
-        try:
-            cache_payload = {
-                "question": request.question,
-                "sql_query": sql_query,
-                "answer": full_answer,
-                "row_count": len(results),
-                "results": results,
-            }
-            cache.set(cache_key, json.dumps(jsonable_encoder(cache_payload)), ex=86400)
-        except Exception as e:
-            logger.warning("Redis cache write failed: %s", e)
-
-    return StreamingResponse(_event_stream(), media_type="text/event-stream")
+    return _answer_event_stream(
+        request=request,
+        sql_query=sql_query,
+        results=results,
+        current_user=current_user,
+        db=db,
+        cache_key=cache_key,
+    )
