@@ -6,6 +6,11 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useDatasets } from '../hooks/useDatasets';
 import { useInactivityLogout } from '../hooks/useInactivityLogout';
 import { logout as endSession } from '../utils/session';
+import { Dataset } from '../types';
+
+// Stable fallback while datasets load: child pages use `datasets` as an effect
+// dependency, so it must not be a new array on every render.
+const NO_DATASETS: Dataset[] = [];
 
 export default function Dashboard() {
   const location = useLocation();
@@ -13,7 +18,7 @@ export default function Dashboard() {
   const [userEmail, setUserEmail] = useState('User');
 
   const { data: fetchedDatasets } = useDatasets();
-  const datasets = fetchedDatasets || [];
+  const datasets = fetchedDatasets ?? NO_DATASETS;
 
   useEffect(() => {
     try {

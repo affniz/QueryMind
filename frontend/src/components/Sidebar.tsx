@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import api, { formatApiError } from '../utils/api';
 import { Database, Folder, FolderOpen, Upload, Plus, ChevronRight, ChevronDown, Search, Trash2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
-import { useDialog } from '../context/DialogContext';
+import { useDialog } from '../context/dialog';
 import { Dataset } from '../types';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
