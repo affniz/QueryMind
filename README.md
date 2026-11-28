@@ -201,6 +201,8 @@ The UI will be available at `http://localhost:5173`.
 |---|---|
 | `npm run build` | Production build (outputs to `frontend/dist/`) |
 | `npm run lint` | Lint with oxlint |
+| `npm run typecheck` | Type-check the app and the tests with `tsc` |
+| `npm test` | Run the frontend unit tests (Node's built-in test runner) |
 | `npm run preview` | Preview the production build locally |
 
 > The frontend communicates with the backend at `http://localhost:8000` by default. When deploying, set `CORS_ORIGINS` on the backend to the frontend's public URL.
@@ -498,14 +500,24 @@ The test suite covers:
 - `results` field present and matching `row_count` in ask responses
 - SQL injection blocking — `DROP TABLE` attacks rejected
 - Prompt injection blocking — unauthorized table access rejected
+- SQL guard bypass attempts, and database-level tenant isolation with the guard disabled
+- Query timeouts, read-only transactions, and the migrations' read-only role lock-down
+- Chat sessions (dataset- and folder-scoped), including cached answers
+- CSV type inference across the whole file
+
+Frontend unit tests (currently the streaming SSE parser) run with Node's built-in test runner:
+
+```bash
+cd frontend
+npm test
+```
 
 ## CI/CD
 
-A GitHub Actions workflow runs the full test suite automatically on every push and pull request to `main`. The workflow:
+A GitHub Actions workflow runs on every push and pull request to `main`, with two jobs:
 
-1. Spins up an `ubuntu-latest` runner (Docker pre-installed)
-2. Installs all dependencies
-3. Runs `pytest` against a testcontainers-managed PostgreSQL instance
+- **`test` (backend):** on Python 3.14, installs the dependencies and runs `pytest` against a testcontainers-managed PostgreSQL instance (Docker is pre-installed on `ubuntu-latest`)
+- **`frontend`:** on Node 22, runs `npm ci`, then `npm run typecheck`, `npm run lint`, `npm test` and `npm run build`
 
 Render auto-deploys the backend and frontend on every push to `main` after the initial setup — no manual intervention required.
 
