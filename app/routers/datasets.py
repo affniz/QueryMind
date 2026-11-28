@@ -1,7 +1,11 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Query
-from sqlalchemy import select, or_, text
+from sqlalchemy import select, or_
 from sqlalchemy.orm import Session
-from app.database import get_db, engine, readonly_engine
+from app.cache import purge_query_cache
+from app.database import get_db, get_readonly_db, engine
+from app.db_roles import QuerySandboxError, run_readonly_query
 from app.models import Dataset, Folder, Relationship, User
 from app.schemas import DatasetResponse, DatasetMoveFolder
 from app.auth import get_current_user
@@ -14,6 +18,8 @@ from app.table_manager import (
 )
 import pandas as pd
 import io
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -74,7 +80,7 @@ async def upload_csv(file:UploadFile=File(...),current_user: User = Depends(get_
     table_name = generate_table_name(current_user.id, dataset.id, file.filename)  # type: ignore[arg-type]
     dataset.table_name = table_name
     try:
-        create_dynamic_table(engine, table_name, df_sample)
+        create_dynamic_table(engine, table_name, df_sample, current_user.id)
 
         # --- Second pass: chunked ingestion ---
         # Stream the full file in 10k-row chunks so even gigabyte-scale CSVs
@@ -109,10 +115,11 @@ async def get_dataset(dataset_id:int,current_user: User = Depends(get_current_us
     return dataset
 
 @router.get("/{dataset_id}/preview")
-async def preview_dataset(
+def preview_dataset(
     dataset_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    readonly_db: Session = Depends(get_readonly_db),
     limit: int = Query(10, ge=1, le=100, description="Number of rows to preview"),
 ):
     dataset = db.execute(
@@ -121,14 +128,22 @@ async def preview_dataset(
     if not dataset:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dataset {dataset_id} not found.")
 
-    with readonly_engine.connect() as conn:
-        rows = conn.execute(
-            text(f'SELECT * FROM "{dataset.table_name}" LIMIT :limit'),
+    try:
+        rows = run_readonly_query(
+            readonly_db,
+            current_user.id,
+            f'SELECT * FROM "{dataset.table_name}" LIMIT :limit',
             {"limit": limit},
-        ).mappings().all()
+        )
+    except QuerySandboxError as e:
+        logger.error("Query sandbox unavailable for preview: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The query sandbox is not configured. Run `python -m app.setup_readonly`.",
+        )
 
     return {"dataset_id": dataset_id, "table_name": dataset.table_name, "rows": [
-        {k: v for k, v in dict(r).items() if k != "_record_id"} for r in rows
+        {k: v for k, v in r.items() if k != "_record_id"} for r in rows
     ]}
 
 
@@ -146,6 +161,8 @@ async def delete_dataset(dataset_id:int,current_user: User = Depends(get_current
 
     db.delete(dataset)
     db.commit()
+    # Cached answers contain rows from this dataset; don't keep serving them.
+    purge_query_cache(current_user.id, dataset_id)
     return {"message":f"Dataset {dataset_id} deleted successfully."}
 
 

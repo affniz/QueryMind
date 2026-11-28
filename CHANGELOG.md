@@ -9,6 +9,21 @@ Versions correspond to project milestones rather than strict semantic releases.
 
 ## [Unreleased]
 
+### Security
+- **Tenant isolation is now enforced by Postgres.** Previously the read-only role could read every table, including `users` (password hashes), `chat_messages` and every other user's datasets, and the SQL guard could be bypassed (subqueries in `WHERE`/select lists, functions such as `query_to_xml`), so one user could read another's data. LLM queries now run under a per-user reader role with access to only that user's tables; the read-only login role has no table privileges. Existing deployments are migrated by revision `d4f8b2e6a1c0` and by `setup_readonly` at startup
+- SQL guard rewritten on `sqlglot`: inspects the whole syntax tree, allowlists functions, and executes the regenerated SQL. Replaces `sqlparse`
+- LLM queries run in a read-only transaction with a `statement_timeout` (`QUERY_TIMEOUT_MS`), and off the event loop, so a slow or malicious query can no longer freeze the API; the answer stream no longer blocks the event loop either
+- Failed logins are throttled per client and email; login response time no longer reveals whether an email is registered; the `/ask` rate-limit counter is now atomic
+- Cached answers are served only after the dataset ownership check and are purged when the dataset is deleted
+- Mid-stream errors return a generic message instead of the raw exception
+
+### Fixed
+- `_record_id` no longer appears in results of non-cached answers
+- `setup_readonly` no longer re-grants the read-only role access to every table; it now takes the role name and password from `READONLY_DATABASE_URL` and works with `postgresql+psycopg://` URLs
+
+### Removed
+- Unused duplicate `ask_question` implementation (including debug `print` statements) from `app/routers/ask.py`
+
 ---
 
 ## [6.0.0] — Chat History & Data Export

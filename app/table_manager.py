@@ -4,6 +4,8 @@ import sqlalchemy as sa
 from sqlalchemy import MetaData
 import pandas as pd
 
+from app.db_roles import grant_dataset_table
+
 DTYPE_MAP = {
     "int64":          sa.BigInteger,
     "float64":        sa.Float,
@@ -35,7 +37,7 @@ def generate_table_name(user_id: int, dataset_id: int, filename: str) -> str:
     return f"{prefix}{sanitized[:max_filename_len]}"
 
 
-def create_dynamic_table(engine: sa.Engine, table_name: str, df: pd.DataFrame) -> None:
+def create_dynamic_table(engine: sa.Engine, table_name: str, df: pd.DataFrame, user_id: int) -> None:
     metadata = MetaData()
     columns = [
         sa.Column("_record_id", sa.BigInteger, primary_key=True, autoincrement=True)
@@ -47,10 +49,9 @@ def create_dynamic_table(engine: sa.Engine, table_name: str, df: pd.DataFrame) -
     table = sa.Table(table_name, metadata, *columns)
     metadata.create_all(engine)
 
+    # Only the owning user's reader role may read the table (see app/db_roles.py).
     with engine.begin() as conn:
-        conn.execute(sa.text(
-            f'GRANT SELECT ON TABLE "{table_name}" TO readonly_user'
-        ))
+        grant_dataset_table(conn, table_name, user_id)
 
 
 def insert_into_dynamic_table(engine: sa.Engine, table_name: str, df: pd.DataFrame) -> None:

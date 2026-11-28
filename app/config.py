@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     MAX_SQL_RETRIES: int = 3
     RATE_LIMIT_REQUESTS: int = 10
     RATE_LIMIT_WINDOW_SECONDS: int = 60
+    # Failed logins allowed per client IP + email before further attempts get 429.
+    LOGIN_RATE_LIMIT_ATTEMPTS: int = 10
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 900
+    # Hard limit on how long a single LLM-generated query may run.
+    QUERY_TIMEOUT_MS: int = 15000
     CORS_ORIGINS: List[str] = Field(
         default=[
             "http://localhost:3000",
